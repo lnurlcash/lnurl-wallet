@@ -10,8 +10,8 @@ import {
 import {encodeCs1WithAmount} from './recoverableNotes'
 import {AmbiguousMutationError} from './errors'
 
-const SIG = encodeCs1WithAmount(1000, new Uint8Array(65).fill(0x01))
-const SIG2 = encodeCs1WithAmount(1000, new Uint8Array(65).fill(0x02))
+const SIG = encodeCs1WithAmount(1000, new Uint8Array(65).fill(0x01), 1)
+const SIG2 = encodeCs1WithAmount(1000, new Uint8Array(65).fill(0x02), 1)
 const MINT_PUBKEY = bytesToHex(
   secp256k1.getPublicKey(secp256k1.utils.randomSecretKey(), true)
 )
@@ -31,10 +31,11 @@ const ok = () => json({status: 'OK'})
 const lookup = (maxWithdrawable: number) =>
   json({
     tag: 'withdrawRequest',
+    payLink: 'https://mint.example/.well-known/lnurlp/mint',
     callback: CALLBACK,
     minWithdrawable: 1000,
     maxWithdrawable,
-    mintPubkey: MINT_PUBKEY
+    lnurlcash: {mintPubkey: MINT_PUBKEY}
   })
 
 // answers by endpoint: the payee's callback, the note lookup (?p=) or the
@@ -47,12 +48,18 @@ const stubMint = (opts: {
   const requests: URL[] = []
   vi.stubGlobal(
     'fetch',
-    vi.fn(async (input: string | URL) => {
+    vi.fn(async (input: string | URL, init?: RequestInit) => {
       const url = new URL(input.toString())
+      // a swap's or a transfer's form body, read like its query
+      if (typeof init?.body === 'string') {
+        for (const [k, v] of new URLSearchParams(init.body)) {
+          url.searchParams.append(k, v)
+        }
+      }
       requests.push(url)
       if (url.href.startsWith(PAYEE.callback)) return (opts.send ?? ok)()
-      if (url.searchParams.has('p')) return lookup(opts.value ?? 0)
-      return (opts.mutation ?? (() => json({status: 'OK', c: SIG})))()
+      if (init?.method !== 'POST') return lookup(opts.value ?? 0)
+      return (opts.mutation ?? (() => json({status: 'OK', c: [SIG]})))()
     })
   )
   return requests
@@ -76,9 +83,16 @@ describe('canPayInternally', () => {
 describe('sendNoteInternally', () => {
   it("sends the whole note as amount and k1 to the payee's callback", async () => {
     const requests = stubMint({})
-    await sendNoteInternally(PAYEE, CALLBACK, 'secretA', 21000)
+    await sendNoteInternally(PAYEE, CALLBACK, 'secretA', 21500)
     expect(requests).toHaveLength(1)
-    expect(requests[0]!.searchParams.get('amount')).toBe('21000')
+    // a POST, the spend in its body (luds 67fbf61)
+    expect(
+      (fetch as unknown as ReturnType<typeof vi.fn>).mock.calls[0]![1]
+    ).toMatchObject({method: 'POST'})
+    expect(
+      (fetch as unknown as ReturnType<typeof vi.fn>).mock.calls[0]![0]
+    ).toBe(PAYEE.callback)
+    expect(requests[0]!.searchParams.get('amount')).toBe('21500')
     expect(requests[0]!.searchParams.get('k1')).toBe('secretA')
   })
 
@@ -130,7 +144,7 @@ describe('payInternalTransfer', () => {
     const [merge, info, send] = requests
     expect(merge!.searchParams.getAll('k1')).toEqual(['secretA', 'secretB'])
     expect(merge!.searchParams.has('amount')).toBe(false)
-    expect(info!.searchParams.get('p')).toBe(merge!.searchParams.get('p1'))
+    expect(info!.searchParams.get('p')).toBe(merge!.searchParams.getAll('p')[0])
     expect(send!.searchParams.get('amount')).toBe('21500')
     expect(send!.searchParams.get('k1')).not.toMatch(/^secret/)
     expect(result).toEqual({paidMsat: 21500})
@@ -138,7 +152,7 @@ describe('payInternalTransfer', () => {
 
   it('splits off the amount, keeps the change, and sends the split note', async () => {
     const requests = stubMint({
-      mutation: () => json({status: 'OK', c: SIG, c2: SIG2}),
+      mutation: () => json({status: 'OK', c: [SIG, SIG2]}),
       value: 5000
     })
     const result = await payInternalTransfer(
@@ -151,7 +165,7 @@ describe('payInternalTransfer', () => {
     )
     const [split, info, send] = requests
     expect(split!.searchParams.get('amount')).toBe('5000')
-    expect(info!.searchParams.get('p')).toBe(split!.searchParams.get('p1'))
+    expect(info!.searchParams.get('p')).toBe(split!.searchParams.getAll('p')[0])
     expect(send!.searchParams.get('amount')).toBe('5000')
     expect(result.paidMsat).toBe(5000)
     expect(result.change).toBeDefined()
@@ -161,7 +175,7 @@ describe('payInternalTransfer', () => {
 
   it('carries both new notes out when sending after the split fails', async () => {
     stubMint({
-      mutation: () => json({status: 'OK', c: SIG, c2: SIG2}),
+      mutation: () => json({status: 'OK', c: [SIG, SIG2]}),
       value: 5000,
       send: () => json({status: 'ERROR', reason: 'already in use'})
     })

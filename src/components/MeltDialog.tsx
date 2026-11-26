@@ -560,10 +560,14 @@ const MeltDialog: Component<MeltDialogProps> = props => {
   // melt demands an exact match - an invoice amount that fails to decode is
   // treated as unknown, not zero, so it's left for the service to judge
   // rather than blocking here
+  // a melt pays any invoice from the value rounded down to whole sats up to
+  // the value (luds b071263): the mint keeps the sub-sat remainder
   const selectionPayable = createMemo(() => {
     if (!selectionValid()) return false
     const amount = invoiceAmountMsat()
-    return amount === null || selectedTotal() === amount
+    if (amount === null) return true
+    const total = selectedTotal()
+    return amount <= total && amount >= Math.floor(total / 1000) * 1000
   })
 
   // covers the invoice but isn't an exact note - Split and pay carves off
@@ -571,7 +575,7 @@ const MeltDialog: Component<MeltDialogProps> = props => {
   const selectionNeedsSplit = createMemo(() => {
     if (!selectionValid()) return false
     const amount = invoiceAmountMsat()
-    return amount !== null && selectedTotal() > amount
+    return amount !== null && amount < Math.floor(selectedTotal() / 1000) * 1000
   })
 
   // the sentence the confirm step restates before anything irreversible

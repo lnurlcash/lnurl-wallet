@@ -150,11 +150,12 @@ describe('bech32m codec', () => {
     expect(decodeCw1(encodeCp1(hexToBytes('ab'.repeat(32))))).toBeNull()
   })
 
-  it("round-trips a cs1 (65 bytes) - past bech32/BIP-173's 90-char limit", () => {
+  it("round-trips a cs1 (69 bytes) - past bech32/BIP-173's 90-char limit", () => {
     const bytes = hexToBytes(`${'cd'.repeat(64)}03`)
-    const cs1 = encodeCs1WithAmount(1000, bytes)
+    const cs1 = encodeCs1WithAmount(1000, bytes, 1_800_000_000)
     expect(cs1.length).toBeGreaterThan(90)
     expect(decodeCs1WithAmount(cs1)?.signature).toEqual(bytes)
+    expect(decodeCs1WithAmount(cs1)?.t).toBe(1_800_000_000)
     expect(isCs1WithAmount(cs1)).toBe(true)
   })
 
@@ -346,27 +347,31 @@ describe('cs1WithAmount (LUD-25 "encode amount in offline sig")', () => {
   const valid = hexToBytes(`${'cd'.repeat(64)}01`)
 
   it('round-trips signature and amount together', () => {
-    const cs1 = encodeCs1WithAmount(1000, valid)
+    const cs1 = encodeCs1WithAmount(1000, valid, 0xfffffffe)
     // matches 25.md's own Encoding-section example verbatim
     expect(cs1.startsWith('cs10n1')).toBe(true)
     expect(decodeCs1WithAmount(cs1)).toEqual({
       amountMsat: 1000,
-      signature: valid
+      signature: valid,
+      t: 0xfffffffe
     })
     expect(isCs1WithAmount(cs1)).toBe(true)
   })
 
   it('rejects a recovery id above 3', () => {
-    expect(decodeCs1WithAmount(encodeCs1WithAmount(1000, bytes))).toBeNull()
+    expect(decodeCs1WithAmount(encodeCs1WithAmount(1000, bytes, 1))).toBeNull()
   })
 
-  // generated via lnurl-mint/.venv/bin/python3, calling
-  // lnurl_mint.bech32m.encode_cs1(amount, bytes([0xcd]*65)) directly - these
-  // are the actual mint's own output (not just self-generated fixtures), so
-  // a match here means this wallet's encoding is byte-for-byte
-  // interoperable with the real service, same cross-check discipline as
-  // deriveNotePubkey's own vectors above
-  it("matches lnurl-mint's own bech32m.encode_cs1 output byte-for-byte", () => {
+  it('refuses a time that is not a u32', () => {
+    expect(() => encodeCs1WithAmount(1000, valid, -1)).toThrow()
+    expect(() => encodeCs1WithAmount(1000, valid, 2 ** 32)).toThrow()
+    expect(() => encodeCs1WithAmount(1000, valid, 1.5)).toThrow()
+  })
+
+  // lnurl-mint's own bech32m.encode_cs1(amount, bytes([0xcd]*65)) output,
+  // from before a cs1 carried t (luds fd80cdd): 65-byte certificates are
+  // a clean break and decode as nothing. The amount prefixes are unchanged.
+  it("refuses lnurl-mint's 65-byte cs1 from before t, keeping its prefixes", () => {
     const VECTORS: {amountMsat: number; cs1: string}[] = [
       {
         amountMsat: 1000,
@@ -402,8 +407,12 @@ describe('cs1WithAmount (LUD-25 "encode amount in offline sig")', () => {
       }
     ]
     for (const v of VECTORS) {
-      expect(encodeCs1WithAmount(v.amountMsat, bytes)).toBe(v.cs1)
+      const fixed = new Uint8Array(valid)
+      const prefix = v.cs1.slice(0, v.cs1.lastIndexOf('1') + 1)
       expect(decodeCs1WithAmount(v.cs1)).toBeNull()
+      expect(
+        encodeCs1WithAmount(v.amountMsat, fixed, 1).startsWith(prefix)
+      ).toBe(true)
     }
   })
 

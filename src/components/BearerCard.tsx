@@ -189,7 +189,7 @@ const BearerCard: Component<BearerCardProps> = props => {
           props.bearer.amount,
           sig,
           mintPubkey
-        )
+        ) !== null
       : verifyNoteSignature(
           k1(),
           props.bearer.url,

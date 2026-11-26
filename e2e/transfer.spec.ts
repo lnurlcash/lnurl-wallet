@@ -50,7 +50,8 @@ const mockSourceMint = async (page: Page) => {
         minWithdrawable: AMOUNT_MSAT,
         maxWithdrawable: AMOUNT_MSAT,
         defaultDescription: 'test note',
-        mintPubkey: SOURCE_MINT_PUBKEY
+        payLink: `${SOURCE}/.well-known/lnurlp/mint`,
+        lnurlcash: {mintPubkey: SOURCE_MINT_PUBKEY}
       })
     }
     if (url.pathname === '/w/cb') {
@@ -88,7 +89,7 @@ const mockDestinationAddress = async (
           ],
           ['text/identifier', ADDRESS]
         ]),
-        withdrawLink: `${DEST}/w`
+        lnurlcash: {withdrawLink: `${DEST}/w`, mintPubkey: SOURCE_MINT_PUBKEY}
       })
     }
     if (url.pathname === '/p/alice') {

@@ -14,7 +14,8 @@ import {
   hashK1,
   cp1FromCk1,
   configurePubkeySecretProvider,
-  configureChangePubkeySecretProvider
+  configureChangePubkeySecretProvider,
+  ServiceError
 } from './lib/index'
 import type {MintFee, InvoiceResult} from './lib/index'
 
@@ -161,6 +162,12 @@ configureChangePubkeySecretProvider(nextChangeSecret)
 //
 // `plain` skips the key-path attempt entirely: a random bearer preimage,
 // disclosed as its 64-hex short-form h rather than a cp1.
+const MINT_KEY_ATTEMPTS = 3
+
+const isUsedKeyRefusal = (err: unknown): boolean =>
+  err instanceof ServiceError &&
+  ['already in use', 'pending'].includes(err.reason.trim().toLowerCase())
+
 export const requestMintInvoice = async (
   callback: string | {callback: string; metadata?: string},
   amountMsat: number,
@@ -177,17 +184,23 @@ export const requestMintInvoice = async (
     )
     return {result, secret}
   }
-  try {
-    const secret = generateMintPubkeySecret(domain)
-    const cp1 = cp1FromCk1(secret)
-    if (cp1) {
+  // A key that is already used - `already in use`, or `pending` under
+  // another open mint invoice (luds 67fbf61) - is retried with the next
+  // fresh key (LUD-25's Rules); the used index is passed, never reused.
+  for (let attempt = 0; attempt < MINT_KEY_ATTEMPTS; attempt++) {
+    try {
+      const secret = generateMintPubkeySecret(domain)
+      const cp1 = cp1FromCk1(secret)
+      if (!cp1) break
       const result = await requestInvoice(callback, amountMsat, cp1)
       return {result, secret}
+    } catch (err) {
+      if (isUsedKeyRefusal(err)) continue
+      // no cash root loaded, or the mint didn't accept this output - either
+      // way, no invoice was issued and nothing was paid, so falling back to
+      // a bearer note below is always safe
+      break
     }
-  } catch {
-    // no cash root loaded, or the mint didn't accept this output - either
-    // way, no invoice was issued and nothing was paid, so falling back to a
-    // bearer note below is always safe
   }
   const secret = generateMintSecret(domain)
   const result = await requestInvoice(callback, amountMsat, hashK1(secret))
@@ -199,9 +212,9 @@ export const requestMintInvoice = async (
 export const formatFeePercent = (ppm: number): string =>
   (ppm / 10_000).toFixed(4).replace(/\.?0+$/, '')
 
-// parseMintFee (src/lib/fees.ts) already collapses a fully-zero fee down to
-// null, so by the time one reaches here at least one of the two components
-// is set - only mention the one(s) that actually are
+// fetchPayRequest (src/lib/mintRequest.ts) already drops a fully-zero fee,
+// so by the time one reaches here at least one of the two components is
+// set - only mention the one(s) that actually are
 export const describeMintFee = (fee: MintFee): string =>
   [
     fee.baseFeeMsat > 0 ? `${msatToSats(fee.baseFeeMsat)} sat flat` : null,

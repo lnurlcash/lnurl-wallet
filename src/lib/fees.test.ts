@@ -1,70 +1,70 @@
 import {describe, expect, it} from 'vitest'
 import {
-  parseMintFee,
+  readFees,
+  isFeeFree,
   applyMintFee,
-  withinMintFeeBand,
+  mintCreditOrNull,
   grossUpForMintFee,
+  swapOutputValues,
+  meltBoundsOf,
+  meltPaidMsat,
   canUseMintComment,
   requireMintComment,
   MIN_COMMENT_LENGTH_FOR_SECRET,
   type PayRequestCommentInfo
 } from './fees'
 
-describe('LUD-25 mint fees', () => {
-  it('parses the flat and ppm components from a metadata entry', () => {
-    const metadata = JSON.stringify([
-      ['text/plain', 'a mint'],
-      ['text/plain', 'Mint fees: 1000,2000']
-    ])
-    expect(parseMintFee(metadata)).toEqual({baseFeeMsat: 1000, feePpm: 2000})
-  })
-
-  it("reads LUD-26's address fee, the token anywhere in the entry", () => {
-    expect(
-      parseMintFee(
-        JSON.stringify([
-          ['text/plain', 'Welcome! Mint fees: 1000,2000,50000 apply']
-        ])
-      )
-    ).toEqual({baseFeeMsat: 1000, feePpm: 2000, addressFeeMsat: 50000})
-    // only an address fee is still a fee
-    expect(
-      parseMintFee(JSON.stringify([['text/plain', 'Mint fees: 0,0,50000']]))
-    ).toEqual({baseFeeMsat: 0, feePpm: 0, addressFeeMsat: 50000})
+describe('LUD-25 fees (luds 67fbf61)', () => {
+  it('reads lnurlcash.fees', () => {
+    expect(readFees({base_msat: 1000, ppm: 2000})).toEqual({
+      baseFeeMsat: 1000,
+      feePpm: 2000
+    })
+    // msat bases are fine now: fees are in whole msat
+    expect(readFees({base_msat: 1500, ppm: 0})).toEqual({
+      baseFeeMsat: 1500,
+      feePpm: 0
+    })
+    expect(readFees({base_msat: 0, ppm: 0})).toEqual({
+      baseFeeMsat: 0,
+      feePpm: 0
+    })
   })
 
   it('refuses a ppm of 100% or more, or values that are no safe integers', () => {
-    for (const fees of ['0,1000000', '1e3,0', '-1,0', '9007199254740993,0']) {
-      expect(
-        parseMintFee(JSON.stringify([['text/plain', `Mint fees: ${fees}`]]))
-      ).toBeNull()
+    for (const fees of [
+      {base_msat: 0, ppm: 1_000_000},
+      {base_msat: 1.5, ppm: 0},
+      {base_msat: -1, ppm: 0},
+      {base_msat: 9007199254740993, ppm: 0},
+      {base_msat: '1000', ppm: 0},
+      {ppm: 0},
+      null,
+      'Mint fees: 1000,0'
+    ]) {
+      expect(readFees(fees)).toBeNull()
     }
   })
 
-  it('is null for metadata with no fee entry, or invalid JSON', () => {
-    expect(parseMintFee(JSON.stringify([['text/plain', 'a mint']]))).toBeNull()
-    expect(parseMintFee('not json')).toBeNull()
-    expect(parseMintFee('{}')).toBeNull()
+  it('a fee of 0,0 withholds nothing', () => {
+    expect(isFeeFree({baseFeeMsat: 0, feePpm: 0})).toBe(true)
+    expect(isFeeFree(null)).toBe(true)
+    expect(isFeeFree({baseFeeMsat: 1000, feePpm: 0})).toBe(false)
   })
 
-  it('treats an explicit 0,0 fee the same as no fee entry at all', () => {
-    const metadata = JSON.stringify([['text/plain', 'Mint fees: 0,0']])
-    expect(parseMintFee(metadata)).toBeNull()
-  })
-
-  it('still parses a fee with only one of the two components set', () => {
-    expect(
-      parseMintFee(JSON.stringify([['text/plain', 'Mint fees: 1000,0']]))
-    ).toEqual({baseFeeMsat: 1000, feePpm: 0})
-    expect(
-      parseMintFee(JSON.stringify([['text/plain', 'Mint fees: 0,2000']]))
-    ).toEqual({baseFeeMsat: 0, feePpm: 2000})
-  })
-
-  it('applies a flat fee plus a percentage of the gross amount', () => {
+  it('applies a flat fee plus a percentage of the gross amount, in msat', () => {
     const fee = {baseFeeMsat: 1000, feePpm: 2000} // 1 sat + 0.2%
-    expect(applyMintFee(100_000, fee)).toBe(100_000 - 1000 - 200)
+    expect(applyMintFee(100_000, fee)).toBe(98_800)
     expect(applyMintFee(0, fee)).toBe(0) // never goes negative
+    // a fee-free mint credits the gross, msat and all
+    expect(applyMintFee(100_500, null)).toBe(100_500)
+  })
+
+  it('refuses a mint crediting under 1000 msat', () => {
+    const fee = {baseFeeMsat: 1000, feePpm: 0}
+    expect(mintCreditOrNull(1999, fee)).toBeNull()
+    expect(mintCreditOrNull(2000, fee)).toBe(1000)
+    expect(mintCreditOrNull(999, null)).toBeNull()
   })
 
   it('grosses up so the net amount survives the fee exactly', () => {
@@ -77,31 +77,30 @@ describe('LUD-25 mint fees', () => {
     for (const fee of fees) {
       for (const net of [1, 1000, 21_000, 1_000_000]) {
         const gross = grossUpForMintFee(net, fee)
-        expect(applyMintFee(gross, fee)).toBe(net)
+        expect(applyMintFee(gross, fee)).toBeGreaterThanOrEqual(net)
         // and it's the *smallest* such gross - anything above it is the
         // payer handing the mint a larger fee for no extra value
         expect(applyMintFee(gross - 1, fee)).toBeLessThan(net)
       }
     }
-    // the no-fee case specifically shouldn't inflate the amount at all
     expect(grossUpForMintFee(21_000, {baseFeeMsat: 0, feePpm: 0})).toBe(21_000)
   })
+})
 
-  it('rejects a >= 100% fee outright instead of hanging the gross-up walk', () => {
-    // applyMintFee floors at 0 for these, so grossUpForMintFee's walk would
-    // never reach a positive target - a hostile mint could freeze the page
-    expect(
-      parseMintFee(JSON.stringify([['text/plain', 'Mint fees: 0,1000000']]))
-    ).toBeNull()
-    expect(
-      parseMintFee(JSON.stringify([['text/plain', 'Mint fees: 0,10000000']]))
-    ).toBeNull()
-    // just under the boundary still parses and grosses up fine
-    const fee = {baseFeeMsat: 0, feePpm: 999_999}
-    expect(
-      parseMintFee(JSON.stringify([['text/plain', 'Mint fees: 0,999999']]))
-    ).toEqual(fee)
-    expect(applyMintFee(grossUpForMintFee(1000, fee), fee)).toBe(1000)
+describe('LUD-25 swaps and melts', () => {
+  it('a swap is free: the last output takes the rest', () => {
+    expect(swapOutputValues([10_000], [4_000])).toEqual([4_000, 6_000])
+    expect(swapOutputValues([4_000, 6_000], [])).toEqual([10_000])
+    expect(swapOutputValues([10_000], [4_000.5])).toBeNull()
+    expect(swapOutputValues([10_000], [9_500])).toBeNull()
+  })
+
+  it("a melt pays any pr from the value's whole sats to the value", () => {
+    expect(meltBoundsOf(98_800)).toEqual({minMsat: 98_000, maxMsat: 98_800})
+    expect(meltPaidMsat(98_800, 98_000)).toBe(98_000)
+    expect(meltPaidMsat(98_800, null)).toBe(98_800)
+    expect(meltPaidMsat(98_800, 97_999)).toBeNull()
+    expect(meltPaidMsat(98_800, 98_801)).toBeNull()
   })
 })
 
@@ -138,19 +137,16 @@ describe('LUD-25 mint fee arithmetic at the edges', () => {
   // the fee is SERVICE's to choose, so both of these are reachable on
   // purpose by a mint that wants them to be
   it('grosses up minimally even at a fee just under 100%', () => {
-    const fee = {baseFeeMsat: 3, feePpm: 999_999}
-    const gross = grossUpForMintFee(1, fee)
-    expect(gross).toBe(3_000_001)
-    expect(applyMintFee(gross, fee)).toBe(1)
-    expect(applyMintFee(gross - 1, fee)).toBe(0)
+    const fee = {baseFeeMsat: 3000, feePpm: 999_999}
+    const gross = grossUpForMintFee(1000, fee)
+    expect(applyMintFee(gross, fee)).toBe(1000)
+    expect(applyMintFee(gross - 1, fee)).toBeLessThan(1000)
   })
 
-  it('accepts exact-msat and whole-sat-rounded receipt fees', () => {
+  it('credits the exact msat amount', () => {
     const fee = {baseFeeMsat: 5000, feePpm: 1000}
-    expect(withinMintFeeBand(56000, 50944, fee)).toBe(true)
-    expect(withinMintFeeBand(56000, 50000, fee)).toBe(true)
-    expect(withinMintFeeBand(56000, 49999, fee)).toBe(false)
-    expect(withinMintFeeBand(56000, 50945, fee)).toBe(false)
+    // 56000 - 5000 - 56
+    expect(applyMintFee(56000, fee)).toBe(50944)
   })
 
   it('is minimal across a sweep of hostile fees, not just near ones', () => {

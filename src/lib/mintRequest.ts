@@ -1,8 +1,9 @@
 import {lnurlFetch} from './net'
 import {parseReadableUrl} from './parseUrl'
 import type {MintFee} from './fees'
-import {parseMintFee, withinMintFeeBand} from './fees'
-import {verifyNoteSignatureForKey} from './signature'
+import {applyMintFee, canUseMintComment, isFeeFree, readFees} from './fees'
+import {lnurlcashOf} from './request'
+import {parseMintKey, verifyNoteSignatureForKey} from './signature'
 import {serviceDomainOf} from './branchDerivation'
 import {
   decodeBolt11AmountMsat,
@@ -26,17 +27,22 @@ export type PayRequestInfo = {
   minSendable: number
   maxSendable: number
   metadata: string
-  // LUD-25: present when paying this mints a bearer note at this raw
-  // LUD-17 withdraw endpoint. Current minting binds the note to a
-  // wallet-chosen secret through the mandatory callback comment.
+  // The fields of the payRequest's `lnurlcash` object (luds 67fbf61), read
+  // flat. withdrawLink: present when this payRequest belongs to a LUD-25
+  // mint - its own mint payRequest, or a LUD-26 Lightning Address there.
   withdrawLink?: string
-  // Optional on this payRequest shape.  When present it is the SERVICE
-  // signing key, which may deliberately differ from the invoice/node key.
+  // The SERVICE signing key, which may deliberately differ from the
+  // invoice/node key. Required with withdrawLink, so a wallet knows the key
+  // before it pays and can check what it mints; fetchPayRequest refuses a
+  // lnurlcash object without a valid one.
   mintPubkey?: string
-  // LUD-25 (optional): parsed from metadata (see fees.ts's parseMintFee) -
-  // absent means SERVICE didn't advertise one, which the spec says to read
-  // as fee-free, not "unknown"
+  // lnurlcash.fees, what a mint here credits; absent when it is fee-free or
+  // SERVICE sent none this kit can read. The invoice's quoted credit is
+  // authoritative.
   mintFee?: MintFee
+  // a mint payRequest: lnurlcash and commentAllowed >= 64. Only one of these
+  // takes a cp1 comment; a LUD-26 Lightning Address never does.
+  isMint?: boolean
   // LUD-12 capacity. It is optional for a generic payRequest, but a current
   // LUD-25 mint payRequest must advertise at least 64 characters so the
   // wallet can send the hex sha256 commitment naming the new note.
@@ -52,14 +58,21 @@ export const fetchPayRequest = async (url: string): Promise<PayRequestInfo> => {
   if (body?.tag !== 'payRequest' || typeof body.callback !== 'string') {
     throw new Error('Not a payRequest (unexpected response).')
   }
-  const mintFee =
-    typeof body.metadata === 'string' ? parseMintFee(body.metadata) : null
+  const cash = lnurlcashOf(body)
+  const {lnurlcash: _raw, withdrawLink: _w, mintPubkey: _m, ...rest} = body
+  const withdrawLink =
+    cash && typeof cash.withdrawLink === 'string' ? cash.withdrawLink : null
+  const mintFee = cash ? readFees(cash.fees) : null
+  const commentAllowed =
+    typeof body.commentAllowed === 'number' ? body.commentAllowed : undefined
   return {
-    ...body,
-    mintFee: mintFee ?? undefined,
+    ...rest,
+    ...(withdrawLink !== null ? {withdrawLink, ...parseMintKey(cash)} : {}),
+    // a fee of 0,0 withholds nothing: read like a fee-free mint
+    mintFee: isFeeFree(mintFee) ? undefined : mintFee!,
+    isMint: withdrawLink !== null && canUseMintComment({commentAllowed}),
     mintToHash: body.mintToHash === true,
-    commentAllowed:
-      typeof body.commentAllowed === 'number' ? body.commentAllowed : undefined
+    commentAllowed
   } as PayRequestInfo
 }
 
@@ -115,6 +128,10 @@ const parseBoundMintCommitment = (
 
 export type InvoiceResult = {
   pr: string
+  // lnurlcash.credit (luds 67fbf61): what the note will be worth once this
+  // invoice is paid, in msat - SERVICE credits exactly this. Show it before
+  // paying. Absent from a payRequest that mints nothing.
+  creditMsat?: number
   // LUD-21 (optional): a URL to poll for this invoice's settlement status
   verify?: string
   // LUD-11: false means SERVICE wants the payRequest LNURL/Lightning
@@ -131,15 +148,17 @@ export type InvoiceResult = {
 // `outputHash` names a current LUD-25 mint output - a `cp1<Q>`, or a bearer
 // note's hex `h` - sent as the mandatory LUD-12 `comment`: a bearer note as
 // its hashlock note's `cp1<Q>` (see noteRef), or with requestInvoiceShort
-// as its 64-hex short form. The parameter is omitted entirely for an
-// ordinary Lightning payment, or for minting to a cx1-registered address
-// via its own callback (which already carries `?username=`) and letting
-// the mint auto-derive the next key itself.
+// as its 64-hex short form. Only ever to a mint payRequest (isMint): it is
+// omitted for an ordinary Lightning payment and for a LUD-26 Lightning
+// Address, where SERVICE picks the note itself. A mint answers a `Q` that is
+// already used `already in use` (or `pending`, named by another open mint
+// invoice): retry with a fresh key. A repeated request for the same `Q` and
+// amount gets the same open invoice back.
 //
 // Pass the payRequest itself rather than its callback to have the invoice
 // checked against its metadata (LUD-06; see invoiceMatchesMetadata).
 export const requestInvoice = async (
-  payRequest: string | {callback: string; metadata?: string},
+  payRequest: string | {callback: string; metadata?: string; mintFee?: MintFee},
   amountMsat: number,
   outputHash?: string,
   short = false
@@ -183,8 +202,31 @@ export const requestInvoice = async (
       "Service returned an invoice that does not commit to its payRequest's metadata."
     )
   }
+  const credit = lnurlcashOf(body)?.credit
+  const creditMsat =
+    typeof credit === 'number' && Number.isSafeInteger(credit) && credit >= 0
+      ? credit
+      : undefined
+  // SERVICE MAY quote more than its advertised fees give, never less
+  if (
+    creditMsat !== undefined &&
+    typeof payRequest !== 'string' &&
+    'mintFee' in payRequest &&
+    payRequest.mintFee &&
+    creditMsat < applyMintFee(amountMsat, payRequest.mintFee)
+  ) {
+    throw new Error(
+      `Service quoted a credit of ${creditMsat} msat, less than its advertised fees give.`
+    )
+  }
+  if (creditMsat !== undefined && creditMsat > amountMsat) {
+    throw new Error(
+      `Service quoted a credit of ${creditMsat} msat for a ${amountMsat} msat invoice.`
+    )
+  }
   return {
     pr: body.pr,
+    ...(creditMsat !== undefined ? {creditMsat} : {}),
     verify: typeof body.verify === 'string' ? body.verify : undefined,
     disposable: body.disposable !== false,
     mintToHash: body.mintToHash === true,
@@ -195,7 +237,7 @@ export const requestInvoice = async (
 // requestInvoice, sending a bearer note's h as its 64-hex short form
 // instead of its cp1
 export const requestInvoiceShort = (
-  payRequest: string | {callback: string; metadata?: string},
+  payRequest: string | {callback: string; metadata?: string; mintFee?: MintFee},
   amountMsat: number,
   outputHash: string
 ): Promise<InvoiceResult> =>
@@ -248,10 +290,13 @@ export const requireBoundMintQuote = (
   if (commitment.h !== h) {
     throw new Error('The mint committed the quote to a different output.')
   }
-  const amountAccepted = fee
-    ? withinMintFeeBand(grossMsat, commitment.amountMsat, fee)
-    : commitment.amountMsat === grossMsat
-  if (!amountAccepted) {
+  // the note must be worth what the invoice quotes, which is at least what
+  // the fees give (luds 67fbf61)
+  if (
+    (invoice.creditMsat !== undefined &&
+      commitment.amountMsat !== invoice.creditMsat) ||
+    commitment.amountMsat < applyMintFee(grossMsat, fee ?? null)
+  ) {
     throw new Error(
       'The mint committed the quote to an unexpected note amount.'
     )

@@ -80,7 +80,7 @@ const MINT_ADDRESS_BAD_URL = `${BASE}/mintaddress-bad`
 const MINT_ADDRESS_UNKNOWN_URL = `${BASE}/mintaddress-unknown`
 const MINT_KEY = `02${'11'.repeat(32)}`
 const NODE_KEY = `02${'33'.repeat(32)}`
-const NOTE_SIGNATURE = encodeCs1WithAmount(1000, new Uint8Array(65))
+const NOTE_SIGNATURE = encodeCs1WithAmount(1000, new Uint8Array(65), 1)
 
 const randomHex = (bytes: number): string =>
   bytesToHex(crypto.getRandomValues(new Uint8Array(bytes)))
@@ -187,16 +187,23 @@ class MockMint {
     return this.respond({status: 'OK', ...body})
   }
 
-  fetch = async (input: string | URL): Promise<Response> => {
+  fetch = async (
+    input: string | URL,
+    init?: RequestInit
+  ): Promise<Response> => {
     const url = new URL(input.toString())
     if (this.dropCallbackResponses && url.pathname === '/w/cb') {
       // process the request for real, then lose the response
       this.dropCallbackResponses = false
-      await this.fetch(input)
+      await this.fetch(input, init)
       this.dropCallbackResponses = true
       throw new TypeError('fetch failed')
     }
-    const params = url.searchParams
+    const post = init?.method === 'POST'
+    // a swap's parameters are its form body (luds 67fbf61)
+    const params = post
+      ? new URLSearchParams(typeof init?.body === 'string' ? init.body : '')
+      : url.searchParams
 
     if (url.pathname === '/pay') {
       return this.respond({
@@ -205,7 +212,11 @@ class MockMint {
         minSendable: 1000,
         maxSendable: 100_000_000,
         metadata: JSON.stringify([['text/plain', 'mock mint']]),
-        withdrawLink: WITHDRAW_URL
+        lnurlcash: {
+          withdrawLink: WITHDRAW_URL,
+          mintPubkey: MINT_KEY,
+          fees: {base_msat: 0, ppm: 0}
+        }
       })
     }
 
@@ -217,8 +228,12 @@ class MockMint {
         minSendable: 1000,
         maxSendable: 100_000_000,
         metadata: JSON.stringify([['text/plain', 'mock mint (comment)']]),
-        withdrawLink: WITHDRAW_URL,
-        commentAllowed: 64
+        commentAllowed: 64,
+        lnurlcash: {
+          withdrawLink: WITHDRAW_URL,
+          mintPubkey: MINT_KEY,
+          fees: {base_msat: 0, ppm: 0}
+        }
       })
     }
 
@@ -241,7 +256,8 @@ class MockMint {
       return this.respond({
         pr: `lnbcmock${id}`,
         verify: `${BASE}/verify/pay/${id}`,
-        disposable: true
+        disposable: true,
+        lnurlcash: {credit: amountMsat}
       })
     }
 
@@ -316,18 +332,16 @@ class MockMint {
         ...(k1 ? {k1} : {}),
         minWithdrawable: note.amountMsat,
         maxWithdrawable: note.amountMsat,
-        mintPubkey: MINT_KEY
+        payLink: PAY_URL,
+        lnurlcash: {mintPubkey: MINT_KEY, fees: {base_msat: 0, ppm: 0}}
       })
     }
 
     if (url.pathname === '/w/cb') {
       const k1s = params.getAll('k1')
       const pr = params.get('pr')
-      const amount = params.get('amount')
-      const p1 = params.get('p1')
-      const p2 = params.get('p2')
-      const h = p1 ? noteIdOfRef(p1) : null
-      const h2 = p2 ? noteIdOfRef(p2) : null
+      const outputs = params.getAll('p').map(noteIdOfRef)
+      const amounts = params.getAll('amount').map(Number)
 
       if (k1s.length === 0) return this.error('missing k1')
       const hashes = k1s.map(noteIdOfK1)
@@ -335,8 +349,9 @@ class MockMint {
       if (notes.some(n => !n)) return this.error('not found')
       if (notes.some(n => n!.pending)) return this.error('pending')
 
-      // melt: LUD-03 semantics untouched - single k1, pr, no h
-      if (pr && k1s.length === 1 && !h) {
+      // melt: LUD-03's GET, a single k1 and pr
+      if (!post) {
+        if (!pr || k1s.length !== 1) return this.error('bad request')
         const hash = hashes[0]
         this.notes.get(hash)!.pending = true
         const meltId = String(this.meltCounter++)
@@ -344,45 +359,31 @@ class MockMint {
         return this.ok({pr, verify: `${BASE}/verify/melt/${meltId}`})
       }
 
-      // rotate: single k1, h only
-      if (h && !h2 && !amount && !pr && k1s.length === 1) {
-        if (this.rotateFails) return this.error('simulated failure')
-        const total = notes.reduce((sum, n) => sum + n!.amountMsat, 0)
-        for (const hash of hashes) {
-          this.spent.add(hash)
-          this.notes.delete(hash)
-        }
-        this.notes.set(h, {amountMsat: total, pending: false})
-        return this.ok({sig: NOTE_SIGNATURE})
+      // swap: a POST, every k1 burned, a note at every p, each but the last
+      // worth its amount, the last the rest
+      if (pr || outputs.length === 0 || outputs.some(o => o === null)) {
+        return this.error('bad request')
       }
-
-      // split: one or many k1s, amount + h + h2, no pr (LUD-25)
-      if (amount && h && h2 && !pr) {
-        const target = Number(amount)
-        const total = notes.reduce((sum, n) => sum + n!.amountMsat, 0)
-        const change = total - target
-        if (change < 0) return this.error('insufficient value')
-        for (const hash of hashes) {
-          this.spent.add(hash)
-          this.notes.delete(hash)
-        }
-        this.notes.set(h, {amountMsat: target, pending: false})
-        this.notes.set(h2, {amountMsat: change, pending: false})
-        return this.ok({sig: NOTE_SIGNATURE, sig2: NOTE_SIGNATURE})
+      if (amounts.length !== outputs.length - 1) {
+        return this.error('bad request')
       }
-
-      // merge: many k1s, h only, no amount/pr
-      if (h && !h2 && !amount && !pr && k1s.length > 1) {
-        const total = notes.reduce((sum, n) => sum + n!.amountMsat, 0)
-        for (const hash of hashes) {
-          this.spent.add(hash)
-          this.notes.delete(hash)
-        }
-        this.notes.set(h, {amountMsat: total, pending: false})
-        return this.ok({sig: NOTE_SIGNATURE})
+      if (outputs.length === 1 && k1s.length === 1 && this.rotateFails) {
+        return this.error('simulated failure')
       }
-
-      return this.error('bad request')
+      const total = notes.reduce((sum, n) => sum + n!.amountMsat, 0)
+      const last = total - amounts.reduce((sum, a) => sum + a, 0)
+      if (last < 0) return this.error('insufficient value')
+      for (const hash of hashes) {
+        this.spent.add(hash)
+        this.notes.delete(hash)
+      }
+      outputs.forEach((h, i) =>
+        this.notes.set(h!, {
+          amountMsat: i < amounts.length ? amounts[i]! : last,
+          pending: false
+        })
+      )
+      return this.ok({c: []})
     }
 
     return this.error('not found')
@@ -801,14 +802,14 @@ describe('service-response sanity checks', () => {
   it('requestInvoice rejects an invoice for a different amount than requested', async () => {
     // the mock's own invoices are amountless (lnbcmockN), which pass
     // through unchecked - this needs one with a decodable, wrong amount
-    vi.stubGlobal('fetch', (async (input: string | URL) => {
+    vi.stubGlobal('fetch', (async (input: string | URL, init?: RequestInit) => {
       const url = new URL(input.toString())
       if (url.pathname === '/pay/cb') {
         return {
           json: async () => ({pr: 'lnbc21n1mockinvoice'})
         } as unknown as Response
       }
-      return mint.fetch(input)
+      return mint.fetch(input, init)
     }) as typeof fetch)
     // requested 100_000 msat; lnbc21n1... decodes to 210 * 100 = 2100
     await expect(requestInvoice(PAY_CALLBACK, 100_000)).rejects.toThrow(
@@ -817,7 +818,7 @@ describe('service-response sanity checks', () => {
   })
 
   it('requestInvoice accepts the invoice when its amount matches', async () => {
-    vi.stubGlobal('fetch', (async (input: string | URL) => {
+    vi.stubGlobal('fetch', (async (input: string | URL, init?: RequestInit) => {
       const url = new URL(input.toString())
       if (url.pathname === '/pay/cb') {
         // lnbc1000n1... decodes to 1000 * 100 = 100_000 msat
@@ -825,7 +826,7 @@ describe('service-response sanity checks', () => {
           json: async () => ({pr: 'lnbc1000n1mockinvoice'})
         } as unknown as Response
       }
-      return mint.fetch(input)
+      return mint.fetch(input, init)
     }) as typeof fetch)
     const result = await requestInvoice(PAY_CALLBACK, 100_000)
     expect(result.pr).toBe('lnbc1000n1mockinvoice')
@@ -957,13 +958,13 @@ describe('a stalled rotate that lands after the probe', () => {
   it('is recovered from the pending output journal', async () => {
     const k1 = randomHex(32)
     mint.seed(k1, 6000)
-    let stalled: string | URL | null = null
-    vi.stubGlobal('fetch', (async (input: string | URL) => {
+    let stalled: [string | URL, RequestInit | undefined] | null = null
+    vi.stubGlobal('fetch', (async (input: string | URL, init?: RequestInit) => {
       if (new URL(String(input)).pathname === '/w/cb') {
-        stalled = input
+        stalled = [input, init]
         throw Object.assign(new Error('timed out'), {name: 'TimeoutError'})
       }
-      return mint.fetch(input)
+      return mint.fetch(input, init)
     }) as unknown as typeof fetch)
 
     const err = await rotateNote(WITHDRAW_CALLBACK, k1).catch(e => e)
@@ -974,7 +975,7 @@ describe('a stalled rotate that lands after the probe', () => {
     // caller drops the carried secret
     expect(await probeBurnedNote(oldUrl)).toBe('live')
 
-    await mint.fetch(stalled!)
+    await mint.fetch(...stalled!)
     expect(mint.isOutstanding(k1)).toBe(false)
     expect(mint.isOutstanding(lost)).toBe(true)
 

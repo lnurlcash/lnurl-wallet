@@ -77,6 +77,25 @@ export class NoteUnknownError extends Error {
   }
 }
 
+// The informational GET answered the note worth 0 (luds fd80cdd): it is
+// burned, or a melt is in flight on it, and the GET does not say which.
+// Nothing to withdraw now. A melt this holder made says which through its
+// LUD-21 verify (request.ts's fetchMeltState); a LUD-26 recovery scan
+// counts the index as used either way.
+export class NoteEmptyError extends Error {
+  constructor() {
+    super(
+      'This note is worth nothing now - it was spent, or a payment from it is in flight.'
+    )
+    this.name = 'NoteEmptyError'
+  }
+}
+
+// LUD-25's fixed reasons (luds fd80cdd), sent in exactly this case and no
+// other. Any other reason is free text and says nothing about the note.
+export const UNKNOWN_NOTE = 'unknown note'
+export const ALREADY_IN_USE = 'already in use'
+
 // SERVICE's own wording for "this k1 is dead" varies by implementation and
 // by endpoint - the informational GET can afford to distinguish "Note
 // already spent." from "Unknown note.", while the mutating callback (an
@@ -84,25 +103,29 @@ export class NoteUnknownError extends Error {
 // "Invalid or already spent k1." since it can't tell which case applies to
 // which k1. Classified here so every note-specific call site gets a
 // consistent, typed error instead of each re-parsing raw reason text.
-// LUD-25 fixes one wording (luds 92abbb3): a burned note is answered
-// exactly "already in use", at the informational GET and the callback
-// alike, and a LUD-26 recovery scan counts it as a used index - so that
-// exact reason is a spent note. The same reason also refuses an output
-// that is already somebody's note; the wording alone cannot tell the two
-// apart, and a caller that named its own outputs looks its inputs up.
-// lnurl-mint's older "Output already in use." names the output only, and
-// stays a plain ServiceError.
-// Only what SERVICE actually said is matched. Anything else - a transport
-// failure, an unparseable body, a rejection carrying no reason at all -
-// is no evidence about the note either way and passes through
+// LUD-25 fixes the wording (luds fd80cdd): at the callback a spend of a
+// burned note is answered exactly "already in use", and a note SERVICE
+// never credited exactly "unknown note", at the callback and the
+// informational GET. A burned note no longer errors at the informational
+// GET: it answers worth 0 (NoteEmptyError). The same "already in use" also
+// refuses an output that is already somebody's note; the wording alone
+// cannot tell the two apart, and a caller that named its own outputs looks
+// its inputs up. lnurl-mint's older "Output already in use." names the
+// output only, and stays a plain ServiceError.
+// The fixed strings are matched first, then the older wordings mints still
+// send. Only what SERVICE actually said is matched. Anything else - a
+// transport failure, an unparseable body, a rejection carrying no reason at
+// all - is no evidence about the note either way and passes through
 // unclassified, so probeBurnedNote reads it as 'unknown' and callers keep
 // every secret they hold.
 export const classifyNoteError = (err: Error): Error => {
   if (!(err instanceof ServiceError)) return err
   const reason = err.reason
-  if (reason === 'pending') return new PendingNoteError()
-  if (/spent/i.test(reason) || reason.trim().toLowerCase() === 'already in use')
+  const lowered = reason.trim().toLowerCase()
+  if (lowered === 'pending') return new PendingNoteError()
+  if (lowered === ALREADY_IN_USE || /spent/.test(lowered))
     return new NoteSpentError(reason)
-  if (/unknown|not found/i.test(reason)) return new NoteUnknownError(reason)
+  if (lowered === UNKNOWN_NOTE || /unknown|not found/.test(lowered))
+    return new NoteUnknownError(reason)
   return err
 }

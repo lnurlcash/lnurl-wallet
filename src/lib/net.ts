@@ -17,11 +17,11 @@ export const configureNetworkGuard = (guard: NetworkGuard): void => {
 // Defaults to fetch with redirects exposed to this module; a host configures
 // this once at startup. A custom transport is trusted to do the same rather
 // than following a redirect before its destination has passed the URL policy.
-// `method` defaults to GET at every call site except LUD-26's Lightning
-// Address registration (addresses.ts), the one place in this kit that isn't
-// a plain k1-bearing GET callback, and the only one sending `body`: its
-// parameters, application/x-www-form-urlencoded. A custom transport must
-// send that body, or registration fails at the SERVICE as a missing field.
+// `method` is GET for lookups, melts and invoice requests. A swap, an
+// internal transfer (luds 67fbf61) and LUD-26's registration send their
+// parameters as `body`, application/x-www-form-urlencoded, with POST, PUT or
+// DELETE. A custom transport must send that body, or they fail at the
+// SERVICE as a missing field.
 export type Transport = (
   url: string,
   signal: AbortSignal,
@@ -79,6 +79,13 @@ const fetchFollowingSafeRedirects = async (
   body?: string
 ): Promise<Response> => {
   let current = startUrl
+  // A request carrying a spend never follows a redirect to another host
+  // (luds fd80cdd): whoever the mint's host sends it on to could redeem it.
+  // A melt carries it in the URL, a swap or internal transfer in its body.
+  const carriesSpend =
+    new URL(startUrl).searchParams.has('k1') ||
+    (body !== undefined && new URLSearchParams(body).has('k1'))
+  const spendHost = carriesSpend ? new URL(startUrl).host : null
   let currentMethod = method
   let currentBody = body
   for (let redirects = 0; ; redirects++) {
@@ -108,6 +115,11 @@ const fetchFollowingSafeRedirects = async (
     if (!isAllowedServiceUrl(next)) {
       throw new AmbiguousMintError(
         'The service redirected somewhere this wallet will not fetch.'
+      )
+    }
+    if (spendHost !== null && new URL(next).host !== spendHost) {
+      throw new AmbiguousMintError(
+        'The service redirected a request carrying a note secret to another host.'
       )
     }
     await response.body?.cancel().catch(() => {})
@@ -206,15 +218,28 @@ export const fetchJson = async (
     )
   }
   const res = await fetchFollowingSafeRedirects(url.toString(), method, body)
+  // a 404 is a route the SERVICE does not have - nothing was processed - and
+  // often an HTML page: its status is the answer, whatever the body
+  if (res.status === 404) {
+    try {
+      return {status: 404, body: await readBoundedJson(res)}
+    } catch {
+      return {status: 404, body: null}
+    }
+  }
   return {status: res.status, body: await readBoundedJson(res)}
 }
 
+// A form body: a record, or entries where a key repeats (a swap's k1, p
+// and amount), sent in order.
+export type FormBody = Record<string, string> | [string, string][]
+
 // the one choke point every LNURLcash request in this kit goes through -
-// lookups, melt, split, merge, rotate, verify, minting.
+// lookups, melt, swaps, verify, minting.
 export const lnurlFetch = async (
   url: string | URL,
   method: string = 'GET',
-  form?: Record<string, string>
+  form?: FormBody
 ): Promise<any> => {
   const {body} = await fetchJson(
     url,

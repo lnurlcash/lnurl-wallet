@@ -82,6 +82,46 @@ describe('configureTransport', () => {
     expect(transport).toHaveBeenCalledTimes(1)
   })
 
+  it('never follows a redirect carrying a spend to another host', async () => {
+    const transport = vi.fn<Transport>().mockResolvedValueOnce(
+      new Response(null, {
+        status: 307,
+        headers: {location: 'https://other.example.com/w/cb?k1=secret'}
+      })
+    )
+    configureTransport(transport)
+    await expect(
+      lnurlFetch('https://mint.example.com/w/cb?k1=secret')
+    ).rejects.toThrow(/another host/)
+    expect(transport).toHaveBeenCalledTimes(1)
+  })
+
+  it('follows a spend-carrying redirect on the same host, and any other off-host', async () => {
+    const transport = vi
+      .fn<Transport>()
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 307,
+          headers: {location: 'https://mint.example.com/v2/w/cb?k1=secret'}
+        })
+      )
+      .mockResolvedValueOnce(new Response(JSON.stringify({status: 'OK'})))
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: {location: 'https://cdn.example.com/lnurlp'}
+        })
+      )
+      .mockResolvedValueOnce(new Response(JSON.stringify({tag: 'payRequest'})))
+    configureTransport(transport)
+    await expect(
+      lnurlFetch('https://mint.example.com/w/cb?k1=secret')
+    ).resolves.toEqual({status: 'OK'})
+    await expect(
+      lnurlFetch('https://mint.example.com/.well-known/lnurlp/mint')
+    ).resolves.toEqual({tag: 'payRequest'})
+  })
+
   it('follows an admitted redirect with the same method', async () => {
     const transport = vi
       .fn<Transport>()
@@ -126,6 +166,48 @@ describe('configureTransport', () => {
       'GET',
       undefined
     )
+  })
+
+  it('never follows a redirect carrying a spend in a POST body to another host', async () => {
+    const transport = vi.fn<Transport>().mockResolvedValueOnce(
+      new Response(null, {
+        status: 307,
+        headers: {location: 'https://elsewhere.example/w/cb'}
+      })
+    )
+    configureTransport(transport)
+    await expect(
+      lnurlFetch('https://mint.example.com/w/cb', 'POST', [
+        ['k1', 'x'],
+        ['p', 'cp1y']
+      ])
+    ).rejects.toThrow(/another host/)
+    expect(transport).toHaveBeenCalledTimes(1)
+  })
+
+  it('sends repeated form keys in order', async () => {
+    const transport = vi.fn<Transport>(
+      async () => new Response(JSON.stringify({status: 'OK'}))
+    )
+    configureTransport(transport)
+    await lnurlFetch('https://mint.example.com/w/cb', 'POST', [
+      ['k1', 'a'],
+      ['k1', 'b'],
+      ['p', 'c'],
+      ['amount', '1000'],
+      ['p', 'd']
+    ])
+    expect(transport.mock.calls[0]![3]).toBe('k1=a&k1=b&p=c&amount=1000&p=d')
+  })
+
+  it('reads a 404 by its status, whatever its body', async () => {
+    configureTransport(
+      async () => new Response('<html>not here</html>', {status: 404})
+    )
+    const {fetchJson} = await import('./net')
+    await expect(
+      fetchJson('https://mint.example.com/.well-known/lnurlp/mint?cx1=x')
+    ).resolves.toEqual({status: 404, body: null})
   })
 
   it('classifies a mid-body stream failure as ambiguous', async () => {

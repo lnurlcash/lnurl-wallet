@@ -83,14 +83,21 @@ class MockMint {
     return Promise.resolve({json: async () => body} as unknown as Response)
   }
 
-  fetch = async (input: string | URL): Promise<Response> => {
+  fetch = async (
+    input: string | URL,
+    init?: RequestInit
+  ): Promise<Response> => {
     const url = new URL(input.toString())
     if (this.dropNextCallback && url.pathname === '/w/cb') {
       this.dropNextCallback = false
-      await this.fetch(input) // process the mutation for real...
+      await this.fetch(input, init) // process the mutation for real...
       throw new TypeError('fetch failed') // ...but lose the response
     }
-    const params = url.searchParams
+    const post = init?.method === 'POST'
+    // a swap's parameters are its form body (luds 67fbf61)
+    const params = post
+      ? new URLSearchParams(typeof init?.body === 'string' ? init.body : '')
+      : url.searchParams
 
     if (url.pathname === '/w') {
       const k1 = params.get('k1')
@@ -103,11 +110,12 @@ class MockMint {
       if (!note) return this.respond({status: 'ERROR', reason: 'not found'})
       return this.respond({
         tag: 'withdrawRequest',
+        payLink: 'https://mint.example/.well-known/lnurlp/mint',
         callback: WITHDRAW_CALLBACK,
         ...(k1 ? {k1} : {}),
         minWithdrawable: note.amountMsat,
         maxWithdrawable: note.amountMsat,
-        mintPubkey: MINT_KEY
+        lnurlcash: {mintPubkey: MINT_KEY}
       })
     }
 
@@ -118,11 +126,8 @@ class MockMint {
       }
       const k1s = params.getAll('k1')
       const pr = params.get('pr')
-      const amount = params.get('amount')
-      const p1 = params.get('p1')
-      const p2 = params.get('p2')
-      const h = p1 ? noteIdOfRef(p1) : null
-      const h2 = p2 ? noteIdOfRef(p2) : null
+      const outputs = params.getAll('p').map(noteIdOfRef)
+      const amounts = params.getAll('amount').map(Number)
       if (k1s.length === 0) {
         return this.respond({status: 'ERROR', reason: 'missing k1'})
       }
@@ -135,31 +140,33 @@ class MockMint {
         return this.respond({status: 'ERROR', reason: 'pending'})
       }
 
-      if (pr && k1s.length === 1 && !h) {
+      // a melt is LUD-03's GET
+      if (!post && pr && k1s.length === 1) {
         this.notes.get(hashes[0])!.pending = true
         return this.respond({status: 'OK'})
       }
-      if (amount && h && h2 && !pr) {
-        const target = Number(amount)
+      // a swap is a POST: a note at every p, each but the last worth its
+      // amount, the last the rest
+      if (
+        post &&
+        !pr &&
+        outputs.length > 0 &&
+        outputs.every(o => o !== null) &&
+        amounts.length === outputs.length - 1
+      ) {
         const total = notes.reduce((sum, n) => sum + n!.amountMsat, 0)
-        const change = total - target
-        if (change < 0) {
+        const last = total - amounts.reduce((sum, a) => sum + a, 0)
+        if (last < 0) {
           return this.respond({status: 'ERROR', reason: 'insufficient value'})
         }
         for (const hash of hashes) this.notes.delete(hash)
-        this.notes.set(h, {amountMsat: target, pending: false})
-        this.notes.set(h2, {amountMsat: change, pending: false})
-        return this.respond({
-          status: 'OK',
-          sig: NOTE_SIGNATURE,
-          sig2: NOTE_SIGNATURE
-        })
-      }
-      if (h && !h2 && !amount && !pr) {
-        const total = notes.reduce((sum, n) => sum + n!.amountMsat, 0)
-        for (const hash of hashes) this.notes.delete(hash)
-        this.notes.set(h, {amountMsat: total, pending: false})
-        return this.respond({status: 'OK', sig: NOTE_SIGNATURE})
+        outputs.forEach((h, i) =>
+          this.notes.set(h!, {
+            amountMsat: i < amounts.length ? amounts[i]! : last,
+            pending: false
+          })
+        )
+        return this.respond({status: 'OK', c: []})
       }
       return this.respond({status: 'ERROR', reason: 'bad request'})
     }
@@ -174,7 +181,7 @@ class MockMint {
         minSendable: 1000,
         maxSendable: 1_000_000,
         metadata: '[["text/plain", "mock"]]',
-        withdrawLink: WITHDRAW_URL
+        lnurlcash: {withdrawLink: WITHDRAW_URL, mintPubkey: MINT_KEY}
       })
     }
 
@@ -658,10 +665,10 @@ describe('ambiguous mint-call failures', () => {
 
     // the mutation's response is lost AND the recovery probe can't get
     // through either (/w unreachable) - neither discard nor commit is safe
-    vi.stubGlobal('fetch', (async (input: string | URL) => {
+    vi.stubGlobal('fetch', (async (input: string | URL, init?: RequestInit) => {
       const url = new URL(input.toString())
       if (url.pathname === '/w') throw new TypeError('network down')
-      return mint.fetch(input)
+      return mint.fetch(input, init)
     }) as typeof fetch)
     try {
       const importedId = await client.importSecret(k1, HOST, 21000)
