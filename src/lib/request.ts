@@ -1,4 +1,5 @@
 import {hexToBytes} from '@noble/hashes/utils.js'
+import {parseReadableUrl} from './parseUrl'
 import {requireNoteK1, serverOf, withNewK1} from './urls'
 import {
   MINT_PUBKEY_PATTERN,
@@ -97,7 +98,7 @@ const requestNoteInfoByRef = async (
   url: string,
   value: string
 ): Promise<HashWithdrawRequestInfo> => {
-  const lookupUrl = new URL(url)
+  const lookupUrl = parseReadableUrl(url)
   lookupUrl.searchParams.delete('k1')
   lookupUrl.searchParams.delete('amount')
   lookupUrl.searchParams.delete('c')
@@ -185,7 +186,7 @@ export const fetchNoteInfo = async (
   // useful recovery action (reconnect the vault and export there). Every
   // legitimate caller already reconstructs a secret-bearing URL first.
   const queried = requireNoteK1(url)
-  const rawUrl = new URL(url)
+  const rawUrl = parseReadableUrl(url)
   rawUrl.searchParams.delete('c')
 
   // a ck1 carries its note's Q
@@ -375,7 +376,7 @@ const callbackRequest = async (
   }
   let cbUrl: URL
   try {
-    cbUrl = new URL(callback)
+    cbUrl = parseReadableUrl(callback)
   } catch {
     throw new Error('The service provided an invalid callback URL.')
   }

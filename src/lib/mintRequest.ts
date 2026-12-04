@@ -1,4 +1,5 @@
 import {lnurlFetch} from './net'
+import {parseReadableUrl} from './parseUrl'
 import type {MintFee} from './fees'
 import {parseMintFee, withinMintFeeBand} from './fees'
 import {verifyNoteSignatureForKey} from './signature'
@@ -145,7 +146,7 @@ export const requestInvoice = async (
 ): Promise<InvoiceResult> => {
   const {callback, metadata} =
     typeof payRequest === 'string' ? {callback: payRequest} : payRequest
-  const cbUrl = new URL(callback)
+  const cbUrl = parseReadableUrl(callback)
   cbUrl.searchParams.set('amount', String(amountMsat))
   if (outputHash !== undefined) {
     const value = outputHash.trim().toLowerCase()
