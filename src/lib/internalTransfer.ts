@@ -14,6 +14,7 @@
 // sends that one. Any failure after that point carries the new notes'
 // secrets out (AmbiguousMutationError) - they are this wallet's money either
 // way, and the caller keeps them as notes until a lookup says otherwise.
+import {parseReadableUrl} from './parseUrl'
 import {serverOf} from './urls'
 import {AmbiguousMintError, AmbiguousMutationError} from './errors'
 import {serviceDomainOf} from './branchDerivation'
@@ -92,7 +93,7 @@ export const sendNoteInternally = async (
 ): Promise<void> => {
   assertSameMint(payee, noteUrl)
   assertSendable(payee, amountMsat)
-  const url = new URL(payee.callback)
+  const url = parseReadableUrl(payee.callback)
   url.searchParams.set('amount', String(amountMsat))
   url.searchParams.set('k1', k1)
   const body = await lnurlFetch(url)

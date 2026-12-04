@@ -1,4 +1,5 @@
 import {bech32} from '@scure/base'
+import {parseReadableUrl} from './parseUrl'
 import {isPreimage} from './bolt11'
 import {
   isCk1,
@@ -309,7 +310,7 @@ export const buildNoteUrl = (
   k1: string,
   amountMsat?: number
 ): string => {
-  const url = new URL(fromLud17(withdrawLink.trim()))
+  const url = parseReadableUrl(fromLud17(withdrawLink.trim()))
   url.searchParams.set('k1', k1.trim().toLowerCase())
   if (amountMsat !== undefined) {
     url.searchParams.set('amount', String(amountMsat))
@@ -338,7 +339,7 @@ export const withNewK1 = (
   amountMsat: number,
   signature?: string
 ): string => {
-  const newUrl = new URL(url)
+  const newUrl = parseReadableUrl(url)
   newUrl.searchParams.set('k1', k1)
   if (amountIsImpliedBySignature(signature)) {
     newUrl.searchParams.delete('amount')
@@ -359,7 +360,7 @@ export const withoutK1 = (
   amountMsat: number,
   signature?: string
 ): string => {
-  const newUrl = new URL(url)
+  const newUrl = parseReadableUrl(url)
   newUrl.searchParams.delete('k1')
   if (amountIsImpliedBySignature(signature)) {
     newUrl.searchParams.delete('amount')
@@ -382,7 +383,7 @@ export const withoutK1 = (
 // would silently drop the note's only declared value - backfilled as an
 // explicit param first, whenever there isn't one already.
 export const withoutSignature = (url: string): string => {
-  const newUrl = new URL(url)
+  const newUrl = parseReadableUrl(url)
   const sig = newUrl.searchParams.get('c')
   if (sig && !newUrl.searchParams.has('amount')) {
     const decoded = decodeCs1WithAmount(sig)
