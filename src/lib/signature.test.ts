@@ -7,7 +7,7 @@ import {
   ck1Pubkey,
   cp1FromCk1,
   hashK1,
-  noteCertificateKind,
+  noteCertificateSignedAt,
   recoverNoteOwnershipPubkey,
   signAddressProof,
   signNoteOwnership,
@@ -26,25 +26,19 @@ import {
 
 const K1 = 'a'.repeat(64)
 
+const T = 1_800_000_000
+
 // a mint's cs1 certificate for the bearer note K1 spends: the standard
 // Lightning `signmessage` double-sha256 wrapping over
-// "LNURLcash:<domain>:<amount_msat>:<hex(Q)>", encoded r || s || recovery-id
-const signAsMint = (
-  priv: Uint8Array,
-  k1: string,
-  amountMsat: number,
-  // null: the superseded domain-less message, still read for stored notes
-  domain: string | null = DOMAIN
-): string => {
-  const id = bearerNoteIdOfPreimage(k1)
-  const message = utf8ToBytes(
-    domain === null
-      ? `LNURLcash:${amountMsat}:${id}`
-      : `LNURLcash:${domain}:${amountMsat}:${id}`
-  )
+// "LNURLcash:<domain>:<amount_msat>:<hex(Q)>:<t>", encoded
+// r || s || recovery-id || u32 t
+const signRaw = (priv: Uint8Array, message: string): Uint8Array => {
   const digest = sha256(
     sha256(
-      new Uint8Array([...utf8ToBytes('Lightning Signed Message:'), ...message])
+      new Uint8Array([
+        ...utf8ToBytes('Lightning Signed Message:'),
+        ...utf8ToBytes(message)
+      ])
     )
   )
   // prehash:false: `digest` is already the final hash a real signer signs;
@@ -53,9 +47,20 @@ const signAsMint = (
     format: 'recovered',
     prehash: false
   })
+  return new Uint8Array([...libSig.subarray(1), libSig[0]!])
+}
+
+const signAsMint = (
+  priv: Uint8Array,
+  k1: string,
+  amountMsat: number,
+  t: number = T
+): string => {
+  const id = bearerNoteIdOfPreimage(k1)
   return encodeCs1WithAmount(
     amountMsat,
-    new Uint8Array([...libSig.subarray(1), libSig[0]!])
+    signRaw(priv, `LNURLcash:${DOMAIN}:${amountMsat}:${id}:${t}`),
+    t
   )
 }
 
@@ -69,7 +74,7 @@ describe('offline signature verification', () => {
     expect(verifyNoteSignature(K1, DOMAIN, amountMsat, cs1, pubHex)).toBe(true)
     expect(
       verifyNoteSignatureHash(hashK1(K1), DOMAIN, amountMsat, cs1, pubHex)
-    ).toBe(true)
+    ).toBe(T)
     expect(verifyNoteSignature(K1, DOMAIN, amountMsat + 1, cs1, pubHex)).toBe(
       false
     )
@@ -97,19 +102,32 @@ describe('offline signature verification', () => {
     ).toBe(true)
   })
 
-  it('still reads a superseded domain-less certificate as legacy', () => {
+  it('reports when the certificate was signed, and t is signed too', () => {
     const priv = secp256k1.utils.randomSecretKey()
     const pubHex = bytesToHex(secp256k1.getPublicKey(priv, true))
-    const legacy = signAsMint(priv, K1, 21000, null)
-    const current = signAsMint(priv, K1, 21000)
-    expect(verifyNoteSignature(K1, DOMAIN, 21000, legacy, pubHex)).toBe(true)
-    expect(noteCertificateKind(K1, DOMAIN, 21000, legacy, pubHex)).toBe(
-      'legacy'
+    const cs1 = signAsMint(priv, K1, 21000, 1_700_000_123)
+    expect(noteCertificateSignedAt(K1, DOMAIN, 21000, cs1, pubHex)).toBe(
+      1_700_000_123
     )
-    expect(noteCertificateKind(K1, DOMAIN, 21000, current, pubHex)).toBe(
-      'current'
-    )
-    expect(noteCertificateKind(K1, DOMAIN, 21001, current, pubHex)).toBe(null)
+    expect(noteCertificateSignedAt(K1, DOMAIN, 21001, cs1, pubHex)).toBe(null)
+    // the same signature carrying another t is no certificate
+    const decoded = decodeCs1WithAmount(cs1)!
+    const retimed = encodeCs1WithAmount(21000, decoded.signature, T)
+    expect(verifyNoteSignature(K1, DOMAIN, 21000, retimed, pubHex)).toBe(false)
+  })
+
+  it('refuses a 65-byte certificate from before t, and the old message', () => {
+    const priv = secp256k1.utils.randomSecretKey()
+    const pubHex = bytesToHex(secp256k1.getPublicKey(priv, true))
+    const id = bearerNoteIdOfPreimage(K1)
+    const old = signRaw(priv, `LNURLcash:${DOMAIN}:21000:${id}`)
+    const words = bech32m.toWords(old)
+    const short = bech32m.encode('cs210n', words, false)
+    expect(decodeCs1WithAmount(short)).toBe(null)
+    expect(verifyNoteSignature(K1, DOMAIN, 21000, short, pubHex)).toBe(false)
+    // the old message under a 69-byte wrapper does not verify either
+    const wrapped = encodeCs1WithAmount(21000, old, T)
+    expect(verifyNoteSignature(K1, DOMAIN, 21000, wrapped, pubHex)).toBe(false)
   })
 
   it('rejects a cs1 relabelled with a different amount', () => {
@@ -118,7 +136,8 @@ describe('offline signature verification', () => {
     const cs1 = signAsMint(priv, K1, 21000)
     const relabelled = encodeCs1WithAmount(
       21001,
-      decodeCs1WithAmount(cs1)!.signature
+      decodeCs1WithAmount(cs1)!.signature,
+      T
     )
     expect(verifyNoteSignature(K1, DOMAIN, 21000, relabelled, pubHex)).toBe(
       false
@@ -203,31 +222,18 @@ describe('signNoteOwnership (LUD-25 key-path spend, ck1)', () => {
 })
 
 describe('verifyNoteSignature - LUD-25 ck1 dispatch', () => {
-  // cs1's message is LNURLcash:<domain>:<amount>:<hex(pk)>, pk hex used directly, no
-  // hashing - see mintRequest.test.ts's own signAsMintForId, same shape
+  // cs1's message is LNURLcash:<domain>:<amount>:<hex(pk)>:<t>, pk hex used
+  // directly, no hashing - see mintRequest.test.ts's own signAsMintForId
   const signAsMintForId = (
     priv: Uint8Array,
     idHex: string,
     amountMsat: number
-  ): string => {
-    const message = utf8ToBytes(`LNURLcash:${DOMAIN}:${amountMsat}:${idHex}`)
-    const digest = sha256(
-      sha256(
-        new Uint8Array([
-          ...utf8ToBytes('Lightning Signed Message:'),
-          ...message
-        ])
-      )
-    )
-    const libSig = secp256k1.sign(digest, priv, {
-      format: 'recovered',
-      prehash: false
-    })
-    return encodeCs1WithAmount(
+  ): string =>
+    encodeCs1WithAmount(
       amountMsat,
-      new Uint8Array([...libSig.subarray(1), libSig[0]!])
+      signRaw(priv, `LNURLcash:${DOMAIN}:${amountMsat}:${idHex}:${T}`),
+      T
     )
-  }
 
   it('verifies a cp1 note (k1=ck1<sig>) against its recovered pubkey', () => {
     const mintPriv = secp256k1.utils.randomSecretKey()
@@ -345,7 +351,8 @@ describe('cp1FromCk1', () => {
 
 describe('signAddressProof (LUD-26 register/update/unregister)', () => {
   // independently recomputes the digest signAddressProof signs - a plain
-  // BIP-340 Schnorr signature by the share key over sha256(message), no
+  // BIP-340 Schnorr signature by the share key over a BIP-340 tagged hash
+  // tagged LNURLcash/<action> (luds 67fbf61), no
   // Lightning-signmessage wrapping - deliberately not importing any helper
   const CX1 = 'cx1' + 'q'.repeat(110)
   const digestFor = (
@@ -354,11 +361,12 @@ describe('signAddressProof (LUD-26 register/update/unregister)', () => {
     username: string,
     cx1?: string
   ) =>
-    sha256(
+    schnorr.utils.taggedHash(
+      `LNURLcash/${action}`,
       utf8ToBytes(
         action === 'unregister'
-          ? `LNURLcash:unregister:${domain}:${username}`
-          : `LNURLcash:${action}:${domain}:${username}:${cx1}`
+          ? `${domain}:${username}`
+          : `${domain}:${username}:${cx1}`
       )
     )
   const keyPair = () => {

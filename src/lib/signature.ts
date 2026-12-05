@@ -44,67 +44,52 @@ export const hashK1 = (k1: string): string => bytesToHex(sha256(hexToBytes(k1)))
 
 // A note's cs1 certificate, signed the same way LUD-13 signs its auth seed
 // phrase - the standard Lightning node `signmessage` wrapping:
-//   message = "LNURLcash:" || domain || ":" || amount_msat (decimal ASCII) || ":" || hex(Q)
+//   message = "LNURLcash:" || domain || ":" || amount_msat || ":" || hex(Q) || ":" || t
 //   digest  = sha256(sha256("Lightning Signed Message:" || message))
 // Q is the note's taproot output key (25.md's Offline verification). For a
 // bearer note that is the Q its hash h names (spend.ts's bearerNote).
-// `domain` is the mint's lowercase hostname, so a certificate never vouches
-// for a note at another mint (luds 92abbb3). Certificates issued before then
-// signed no domain; notes people hold still carry them, so they still
-// verify (noteCertificateKind reports which it was).
+// `domain` is the mint's host as spendDomainOf canonicalises it, so a
+// certificate never vouches for a note at another mint, and t (decimal
+// Unix seconds) is when SERVICE signed it, carried in the cs1 itself
+// (luds fd80cdd). A certificate proves the note was outstanding at t, not
+// that it still is: weigh its age.
 const LIGHTNING_SIGNED_MESSAGE_PREFIX = utf8ToBytes('Lightning Signed Message:')
 
-const noteSignatureDigestForId = (
-  noteId: string,
+// The message a SERVICE certifies for the note Q (64 hex) at `domain` (a
+// note URL, a mint URL or a bare host), signed at Unix time `t`.
+export const noteSignatureMessageForKey = (
+  outputKeyHex: string,
+  domain: string,
   amountMsat: number,
-  domain: string | null
-): Uint8Array => {
-  if (!/^[0-9a-fA-F]{64}$/.test(noteId.trim())) {
+  t: number
+): string => {
+  if (!/^[0-9a-fA-F]{64}$/.test(outputKeyHex.trim())) {
     throw new Error('A note id must be 32 bytes of hex.')
   }
-  const id = noteId.trim().toLowerCase()
+  const id = outputKeyHex.trim().toLowerCase()
+  return `LNURLcash:${spendDomainOf(domain)}:${amountMsat}:${id}:${t}`
+}
+
+export const noteSignatureDigestForKey = (
+  outputKeyHex: string,
+  domain: string,
+  amountMsat: number,
+  t: number
+): Uint8Array => {
   const message = utf8ToBytes(
-    domain === null
-      ? `LNURLcash:${amountMsat}:${id}`
-      : `LNURLcash:${serviceDomainOf(domain)}:${amountMsat}:${id}`
+    noteSignatureMessageForKey(outputKeyHex, domain, amountMsat, t)
   )
   return sha256(
     sha256(new Uint8Array([...LIGHTNING_SIGNED_MESSAGE_PREFIX, ...message]))
   )
 }
 
-// recovers the signer's pubkey from (note id, amountMsat, cs1) and checks
-// it against `mintPubkey` - true only if both match. The cs1's 65 bytes are
-// r || s || recovery-id (25.md's Encoding).
-const normalizeSignatureHex = (
-  signature: string,
-  expectedAmountMsat: number
-): string | null => {
-  const current = decodeCs1WithAmount(signature)
-  // The current wire carries the amount as well as signing it. Both claims
-  // must agree; otherwise a copied payload under a different cs HRP would be
-  // accepted while reporting an amount the signer never certified.
-  if (current && current.amountMsat !== expectedAmountMsat) return null
-  const decoded = current?.signature
-  return decoded ? bytesToHex(decoded) : null
-}
-
-const verifyNoteSignatureDigest = (
+// Does r || s || recovery-id recover to `mintPubkeyHex` over `digest`?
+const recoversTo = (
   digest: Uint8Array,
-  signature: string,
-  mintPubkeyHex: string,
-  expectedAmountMsat: number
+  signature: Uint8Array,
+  mintPubkeyHex: string
 ): boolean => {
-  const signatureHex = normalizeSignatureHex(signature, expectedAmountMsat)
-  if (!signatureHex) return false
-  let wireSig: Uint8Array
-  try {
-    wireSig = hexToBytes(signatureHex)
-  } catch {
-    return false
-  }
-  if (wireSig.length !== 65) return false
-  const target = mintPubkeyHex.toLowerCase()
   try {
     // `digest` is already the final double-sha256 per the spec/LUD-13 -
     // @noble/curves' recoverPublicKey otherwise defaults to `prehash:
@@ -112,140 +97,117 @@ const verifyNoteSignatureDigest = (
     // recover against a value nothing ever actually signed and never
     // match a real signer's key
     const recidLeading = new Uint8Array([
-      wireSig[64]!,
-      ...wireSig.subarray(0, 64)
+      signature[64]!,
+      ...signature.subarray(0, 64)
     ])
     const recovered = secp256k1.recoverPublicKey(recidLeading, digest, {
       prehash: false
     })
-    return bytesToHex(recovered) === target
+    return bytesToHex(recovered) === mintPubkeyHex.trim().toLowerCase()
   } catch {
     return false
   }
 }
 
-export type CertifiedOver = 'current' | 'legacy'
-
-// which message a certificate verified over, if any: the current one bound
-// to `domain`, or the superseded one without a domain
-const certifiedOverAnyId = (
-  noteIds: string[],
+// A note's certificate, by its Q (hex) directly: the time it was signed at,
+// t, or null when it does not verify. The cs1 must state `amountMsat` in
+// its human-readable part as well as sign it - a payload moved under
+// another amount's prefix would otherwise verify while displaying an
+// amount nobody certified. Never throws.
+export const verifyNoteSignatureForKey = (
+  outputKeyHex: string,
   domain: string,
   amountMsat: number,
-  signatureHex: string,
+  signature: string,
   mintPubkeyHex: string
-): CertifiedOver | null => {
-  for (const [kind, boundTo] of [
-    ['current', domain],
-    ['legacy', null]
-  ] as const) {
-    const verifies = noteIds.some(noteId => {
-      try {
-        return verifyNoteSignatureDigest(
-          noteSignatureDigestForId(noteId, amountMsat, boundTo),
-          signatureHex,
-          mintPubkeyHex,
-          amountMsat
-        )
-      } catch {
-        return false
-      }
-    })
-    if (verifies) return kind
+): number | null => {
+  const cs1 = decodeCs1WithAmount(signature)
+  if (!cs1 || cs1.amountMsat !== amountMsat) return null
+  let digest: Uint8Array
+  try {
+    digest = noteSignatureDigestForKey(outputKeyHex, domain, amountMsat, cs1.t)
+  } catch {
+    return null
   }
-  return null
+  return recoversTo(digest, cs1.signature, mintPubkeyHex) ? cs1.t : null
 }
 
-// The note ids a certificate for the note spent by `k1` may be signed over:
-// its Q, read or derived locally from k1's own shape with no network - a
-// ck1 carries it, a cw1's control block commits to it, a hex preimage's
-// bearer note is built from it. Only the certificate is checked here, not
-// whether k1 itself opens Q; for a ck1 that needs the note's domain, see
+// The note id a certificate for the note spent by `k1` is signed over: its
+// Q, read or derived locally from k1's own shape with no network - a ck1
+// carries it, a cw1's control block commits to it, a hex preimage's bearer
+// note is built from it. Only the certificate is checked here, not whether
+// k1 itself opens Q; for a ck1 that needs the note's domain, see
 // recoverNoteOwnershipPubkey.
-const noteIdsOfK1 = (k1: string): string[] => {
+const noteIdOfK1 = (k1: string): string | null => {
   if (isCk1(k1)) {
     const pubkey = ck1Pubkey(k1)
-    return pubkey ? [bytesToHex(pubkey)] : []
+    return pubkey ? bytesToHex(pubkey) : null
   }
-  if (isCw1(k1)) {
-    const outputKeyHex = outputKeyOfCw1(k1)
-    return outputKeyHex ? [outputKeyHex] : []
-  }
+  if (isCw1(k1)) return outputKeyOfCw1(k1)
   try {
-    return [bearerNoteIdOfPreimage(k1)]
+    return bearerNoteIdOfPreimage(k1)
   } catch {
-    return [] // a malformed stored k1 is unverifiable, never a crash
+    return null // a malformed stored k1 is unverifiable, never a crash
   }
 }
 
-// `domain` is the note's mint - its URL, host or bare hostname
-export const noteCertificateKind = (
+// When the certificate of the note `k1` spends was signed, or null when it
+// does not verify. `domain` is the note's mint - its URL, host or bare
+// hostname.
+export const noteCertificateSignedAt = (
   k1: string,
   domain: string,
   amountMsat: number,
-  signatureHex: string,
+  signature: string,
   mintPubkeyHex: string
-): CertifiedOver | null =>
-  certifiedOverAnyId(
-    noteIdsOfK1(k1),
-    domain,
-    amountMsat,
-    signatureHex,
-    mintPubkeyHex
-  )
+): number | null => {
+  const id = noteIdOfK1(k1)
+  return id === null
+    ? null
+    : verifyNoteSignatureForKey(
+        id,
+        domain,
+        amountMsat,
+        signature,
+        mintPubkeyHex
+      )
+}
 
 export const verifyNoteSignature = (
   k1: string,
   domain: string,
   amountMsat: number,
-  signatureHex: string,
+  signature: string,
   mintPubkeyHex: string
 ): boolean =>
-  noteCertificateKind(k1, domain, amountMsat, signatureHex, mintPubkeyHex) !==
+  noteCertificateSignedAt(k1, domain, amountMsat, signature, mintPubkeyHex) !==
   null
 
 // A sealed vault discloses h=sha256(k1), not k1. A bound-mint receipt
 // certifies the bearer note h names, so the companion can authenticate it
-// without asking the device to export the bearer secret.
+// without asking the device to export the bearer secret. Returns t, or
+// null.
 export const verifyNoteSignatureHash = (
   h: string,
   domain: string,
   amountMsat: number,
-  signatureHex: string,
+  signature: string,
   mintPubkeyHex: string
-): boolean => {
-  let noteIds: string[]
+): number | null => {
+  let id: string
   try {
-    noteIds = [bearerNoteIdOfHash(h)]
+    id = bearerNoteIdOfHash(h)
   } catch {
-    return false
+    return null
   }
-  return (
-    certifiedOverAnyId(
-      noteIds,
-      domain,
-      amountMsat,
-      signatureHex,
-      mintPubkeyHex
-    ) !== null
-  )
-}
-
-// A note's certificate, by its Q (hex) directly.
-export const verifyNoteSignatureForKey = (
-  outputKeyHex: string,
-  domain: string,
-  amountMsat: number,
-  signatureHex: string,
-  mintPubkeyHex: string
-): boolean =>
-  certifiedOverAnyId(
-    [outputKeyHex],
+  return verifyNoteSignatureForKey(
+    id,
     domain,
     amountMsat,
-    signatureHex,
+    signature,
     mintPubkeyHex
-  ) !== null
+  )
+}
 
 // ---- LUD-25 key-path spends (ck1) ----
 //
@@ -317,55 +279,45 @@ export const recoverNoteOwnershipPubkey = (
   }
 }
 
-// ---- LUD-25: un-/registering a Lightning Address (Seed & derivation) ----
+// ---- LUD-26: un-/registering a Lightning Address ----
 //
-// Proof that SERVICE requires before overwriting an already-claimed
-// username, or before unregistering one at all (25.md: "Registering, or
-// later unregistering, a username against a cx1 MUST always be proven,
-// never merely asserted"). Same BIP-340 Schnorr construction as
-// signNoteOwnership above, over a per-action,
-// per-domain, per-username message instead of one fixed value -
-// domain-separated so a signature captured for one action/username can
-// never be replayed as the other, against a different username sharing the
-// same branch, OR (2026-09-18, luds#cx1-domain-replay) against a different
-// SERVICE: a bare cx1 (P/chaincode) carries no proof of which domain's hash
-// a WALLET derived it under - that derivation is entirely WALLET-side and
-// invisible to a verifier - so without `domain` folded into the signed
-// message itself, any SERVICE that ever legitimately received one register/
-// unregister proof from this wallet could replay it verbatim against every
-// other SERVICE's own /p/{username}. `domain` here is addressProofUrl's own
-// `server` reduced to a bare hostname (addresses.ts) - matching exactly what
-// a SERVICE verifies against (lnurl-mint's router.py resolves this from its
-// OWN configured base_url/onion_url, never a request's Host header) - the
-// same hostname LUD-26's S hashes. Hashed to a
-// 32-byte digest before signing: `domain`/`username` are variable-length, so
-// the raw message would otherwise only rarely land on the 32 bytes most
-// Schnorr signers require.
-// A Lightning Address registration proof (LUD-26): a BIP-340 signature by a
-// share's own key p (branchDerivation.ts's deriveShareNode), verified by the
-// SERVICE against x(P) of a cx1, over
+// A registration proof: a BIP-340 signature by a share's own key p
+// (branchDerivation.ts's deriveShareNode), verified by the SERVICE against
+// x(P) of a cx1, over a BIP-340 tagged hash (luds 67fbf61):
 //
-//   sha256("LNURLcash:register:" || domain || ":" || username || ":" || cx1)        POST, and a PUT's newsig
-//   sha256("LNURLcash:update:" || domain || ":" || username || ":" || new cx1)     a PUT's sig, by the key on file
-//   sha256("LNURLcash:unregister:" || domain || ":" || username)                   DELETE, by the key on file
+//   tagged_hash("LNURLcash/register",   domain:username:cx1)   POST, and a PUT's newsig
+//   tagged_hash("LNURLcash/update",     domain:username:cx1)   a PUT's sig by the key on file, cx1 the new one
+//   tagged_hash("LNURLcash/unregister", domain:username)       DELETE, by the key on file
 //
-// `domain` stops a proof one mint saw being replayed at another, binding
-// the cx1 stops it putting another chain code around the same key or
-// redirecting an update, and the username is signed lowercase, as the
-// SERVICE stores it.
+// `domain` (the mint's host, canonicalised as LUD-25's domain) stops a proof
+// one mint saw being replayed at another, binding the cx1 stops it putting
+// another chain code around the same key or redirecting an update, and the
+// username and cx1 are signed lowercase, as the SERVICE stores them.
 export type AddressProofAction = 'register' | 'update' | 'unregister'
 
-const addressProofMessage = (
+// the message a proof's tagged hash is over
+export const addressProofMessage = (
   action: AddressProofAction,
   domain: string,
   username: string,
   cx1?: string
-): Uint8Array => {
+): string => {
   const at = `${serviceDomainOf(domain)}:${username.trim().toLowerCase()}`
-  if (action === 'unregister') return utf8ToBytes(`LNURLcash:unregister:${at}`)
+  if (action === 'unregister') return at
   if (!cx1) throw new Error(`A ${action} proof binds the cx1 it puts on file.`)
-  return utf8ToBytes(`LNURLcash:${action}:${at}:${cx1.trim().toLowerCase()}`)
+  return `${at}:${cx1.trim().toLowerCase()}`
 }
+
+export const addressProofDigest = (
+  action: AddressProofAction,
+  domain: string,
+  username: string,
+  cx1?: string
+): Uint8Array =>
+  schnorr.utils.taggedHash(
+    `LNURLcash/${action}`,
+    utf8ToBytes(addressProofMessage(action, domain, username, cx1))
+  )
 
 // returns the raw 64-byte Schnorr signature - callers hex-encode it for the
 // wire, not bech32m: unlike ck1/cs1 this value is never a note's own bearer
@@ -381,7 +333,7 @@ export const signAddressProof = (
   // comment for why (a retried request should resend the exact same proof,
   // not a fresh-but-equally-valid one)
   schnorr.sign(
-    sha256(addressProofMessage(action, domain, username, cx1)),
+    addressProofDigest(action, domain, username, cx1),
     shareSecretKey,
     ZERO_AUX_RAND
   )
@@ -407,15 +359,12 @@ export const cp1FromCk1 = (ck1: string): string | null => {
   return pubkey ? encodeCp1(pubkey) : null
 }
 
-// A rotate/split/merge's c/c2: a cs1 certificate, preserved exactly as
-// SERVICE disclosed it, so the note's own stored URL/certificate matches
-// the wire value byte-for-byte. verifyNoteSignatureDigest (via
-// normalizeSignatureHex) is the one place that needs raw bytes.
-export const requireMutationSignature = (
-  body: any,
-  field: 'c' | 'c2'
-): string => {
-  const signature = body?.[field]
+// A swap's certificates: `c` is an array, the i-th for the i-th `p` (luds
+// 67fbf61). Each is a cs1, preserved exactly as SERVICE disclosed it, so
+// the note's own stored URL/certificate matches the wire value
+// byte-for-byte.
+export const requireMutationSignature = (body: any, index: number): string => {
+  const signature = Array.isArray(body?.c) ? body.c[index] : undefined
   if (typeof signature === 'string' && isCs1WithAmount(signature)) {
     return signature.trim()
   }
@@ -427,6 +376,6 @@ export const requireMutationSignature = (
   // fresh secret(s), so this must stay an AmbiguousMintError and not a
   // plain Error, or that fund-safety path silently stops firing.
   throw new AmbiguousMintError(
-    `SERVICE confirmed the mutation without a valid ${field} certificate.`
+    `SERVICE confirmed the swap without a valid certificate for output ${index + 1}.`
   )
 }

@@ -1,5 +1,95 @@
 # Changelog
 
+## 0.22.0 - unreleased
+
+Breaking. Follows LUD-25/26 as of lnurl/luds `b071263`, the same round as
+`lnurlcash-core` 0.5.0 and `lnurlcash-conformance` 0.19.0 (it began at
+`fd80cdd`, conformance 0.17.0; the second list below is what `67fbf61` and
+`b071263` added). The kit shares the wallet's version, so this is the
+release the next wallet tag publishes. Read
+[MIGRATION-0.22.md](./MIGRATION-0.22.md) before upgrading.
+
+As of luds `67fbf61` and `b071263` (conformance 0.18.0 - 0.19.0):
+
+- **Breaking - one `lnurlcash` object.** `fetchPayRequest` and the note
+  lookups read `withdrawLink`, `mintPubkey`, `fees` and `c` from the
+  response's `lnurlcash` object, never the top level; a `withdrawRequest`
+  without one is a plain LUD-03 voucher and is refused as a note.
+  `PayRequestInfo` keeps the fields flat and gains `isMint` (lnurlcash and
+  `commentAllowed >= 64`); `lnurlcashOf(body)` reads the object.
+- **Breaking - swaps are one POST.** `swapNotesWithHash(callback, k1s,
+outputs, amounts)` sends every `k1`, `p` and `amount` form-encoded in the
+  body and returns one certificate per output, from `c` as an array.
+  `rotateNoteWithHash`, `splitNoteWithHash` and `mergeNotesWithHash` (and
+  everything on them) are swaps; `p1`, `p2` and `c2` are gone. A melt stays
+  a GET. `requireMutationSignature(body, index)` takes the output's index.
+  `lnurlFetch` takes a form as entries, keys repeating.
+- **Breaking - fees only when value enters.** `MintFee` loses
+  `addressFeeMsat`; `parseMintFee` is replaced by `readFees(lnurlcash.fees)`.
+  `applyMintFee` credits whole msat, no rounding to sats, and a fee-free mint
+  credits the gross. `requestInvoice` returns the quoted `creditMsat` and
+  refuses a quote below what the fees give, or above the invoice. Swaps are
+  free; a split amount is any positive whole msat. New `MIN_NOTE_MSAT`,
+  `mintCreditOrNull`, `swapOutputValues`, `meltBoundsOf`, `meltPaidMsat`,
+  `isFeeFree`, `proportionalFee`. A fee of 0,0 reads as no fee.
+- **Melt bounds.** A note's `minWithdrawable` is its value rounded down to
+  whole sats: a melt may pay any invoice from there to the value.
+- **Breaking - tagged-hash address proofs.** `signAddressProof` signs
+  `tagged_hash("LNURLcash/<action>", domain:username[:cx1])`; new
+  `addressProofMessage`, `addressProofDigest`. Usernames are `a-z0-9-_.`
+  only and not `mint` or `_` (`isValidUsername`, refused locally). New
+  `checkCx1(server, cx1)` for LUD-26's `mint?cx1=` check. The address fee is
+  no longer advertised: the registration's `pr` is the quote.
+- **Breaking - internal transfers are a POST**, and `isRegisteredAddress`
+  is a payRequest with `lnurlcash` that is no mint payRequest.
+- A spend in a POST body never follows a redirect to another host either;
+  `fetchJson` answers a 404 by its status whatever its body.
+- `conformance.test.ts` drives the kit against `lnurlcash-conformance`
+  0.19.0's mock mint (a dev dependency); the spec vectors replay both
+  transcripts.
+
+As of luds `fd80cdd` (conformance 0.17.0):
+
+- **Breaking - timed certificates.** A `cs1` is 69 bytes, `r || s ||
+recovery-id || u32 t`, over `LNURLcash:<domain>:<amount_msat>:<hex(Q)>:<t>`;
+  a 65-byte one decodes as nothing. `encodeCs1WithAmount(amount, sig, t)`,
+  `decodeCs1WithAmount` returns `t`. `verifyNoteSignatureForKey` and
+  `verifyNoteSignatureHash` return the `t` they verified, or `null`;
+  `noteCertificateSignedAt` replaces `noteCertificateKind`, and
+  `CertifiedOver` and the domain-less legacy certificate are gone. New
+  `noteSignatureMessageForKey` / `noteSignatureDigestForKey`.
+- **Breaking - a gone note answers worth 0.** A burned note, or one with a
+  melt in flight, answers the informational GET as a `withdrawRequest` worth
+  0 with no certificate. `isEmptyNote(info)`; `settleNote` throws the new
+  `NoteEmptyError` for one; `probeBurnedNote` reads it as `'gone'`;
+  `scanForAddressNotes` counts it as a used index (`onSpent`), not a find;
+  `payInternalTransfer` refuses to send one.
+- **Breaking - `payLink` required.** `fetchNoteInfo` and its by-hash and
+  by-pubkey variants refuse a `withdrawRequest` without an allowed LUD-19
+  `payLink`; `WithdrawRequestInfo.payLink` is a string.
+- **Breaking - `mintPubkey` required on a minting payRequest.**
+  `fetchPayRequest` refuses one with a `withdrawLink` and `commentAllowed`
+  but no valid `mintPubkey`. A registered Lightning Address's payRequest
+  needs none.
+- **Melt verify.** A melt's `OK` carries LUD-21 `verify` (`MeltResult.verify`,
+  dropped if it is not a URL the kit would fetch). New `fetchMeltState(verify,
+pr?)` and `parseMeltVerify(body)` read it as `MeltState`: `inFlight`,
+  `settled` (with the preimage, checked against `pr` when given) or `failed`
+  (LUD-21 `Not found`: the payment failed and the note is restored).
+- **Exact reasons.** `classifyNoteError` matches LUD-25's `unknown note` and
+  `already in use` first (`UNKNOWN_NOTE`, `ALREADY_IN_USE`), the older
+  wordings after. `sendNoteInternally` classifies its refusals too.
+- ~~Fees round down to whole satoshis; whole-sat splits~~ - superseded by
+  `67fbf61` above: credits and swap amounts are whole msat.
+  `grossUpForMintFee` accepts `null`; `withinMintFeeBand` is gone.
+- **Domains.** `spendDomainOf`, and `serviceDomainOf` with it, is the host
+  lowercased, in A-label form, without port, userinfo or trailing dot, for
+  any scheme, a bech32 LNURL included. LUD-26 hashes the same string.
+- **Redirects.** A request carrying a spend (`k1`) never follows a redirect
+  to another host.
+- `specVectors.test.ts` runs the new `domains`, `fees`, `timelock_note`,
+  `transcripts` and LUD-26 descriptor vectors.
+
 ## 0.14.0 - unreleased
 
 - `decodeBolt11ExpiresAt(pr)`: when an invoice stops being payable (unix

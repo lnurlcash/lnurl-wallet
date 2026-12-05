@@ -1,6 +1,8 @@
 import {afterEach, describe, expect, it, vi} from 'vitest'
 import {schnorr} from '@noble/curves/secp256k1.js'
 import {bytesToHex, hexToBytes} from '@noble/hashes/utils.js'
+import {sha256} from '@noble/hashes/sha2.js'
+import {bech32} from '@scure/base'
 import {
   fetchNoteInfo,
   fetchNoteInfoByPubkey,
@@ -8,6 +10,7 @@ import {
   rotateNoteWithHash,
   splitNoteWithHash,
   mergeNotesWithHash,
+  swapNotesWithHash,
   rotateNoteWithHashShort,
   splitNoteWithHashShort,
   mergeNotesWithHashShort,
@@ -16,7 +19,13 @@ import {
   rotateNote,
   upgradeNote,
   splitNote,
-  mergeNotes
+  mergeNotes,
+  meltNote,
+  fetchMeltState,
+  parseMeltVerify,
+  probeBurnedNote,
+  settleNote,
+  isEmptyNote
 } from './request'
 import {hashK1, signNoteOwnership, cp1FromCk1} from './signature'
 import {
@@ -34,13 +43,30 @@ const sig65 = (fill: number) => {
   sig[64] = 1
   return sig
 }
-const CS1 = encodeCs1WithAmount(1000, sig65(0xab))
+const CS1 = encodeCs1WithAmount(1000, sig65(0xab), 1_800_000_000)
 import {
   AmbiguousMintError,
   AmbiguousMutationError,
-  PendingNoteError
+  NoteEmptyError,
+  NoteSpentError,
+  NoteUnknownError,
+  PendingNoteError,
+  ServiceError,
+  classifyNoteError
 } from './errors'
 import {configureSecretProvider, configurePubkeySecretProvider} from './secrets'
+
+// a request's parameters, from its query and its form body alike (a swap is
+// a form-encoded POST)
+const sent = (input: string | URL, init?: RequestInit): URL => {
+  const url = new URL(input.toString())
+  if (typeof init?.body === 'string') {
+    for (const [k, v] of new URLSearchParams(init.body)) {
+      url.searchParams.append(k, v)
+    }
+  }
+  return url
+}
 
 const K1 = 'a'.repeat(64)
 const NOTE_URL = `https://mint.example.com/withdraw?k1=${K1}&amount=21000`
@@ -50,17 +76,18 @@ afterEach(() => vi.unstubAllGlobals())
 
 describe('mandatory offline-verification fields', () => {
   it('checks a note by hash without sending its bearer secret', async () => {
-    const fetchMock = vi.fn(async (input: string | URL) => {
-      const request = new URL(input.toString())
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const request = sent(input, init)
       expect(request.searchParams.get('k1')).toBeNull()
       expect(request.searchParams.get('p')).toBe(noteRef(hashK1(K1)))
       return {
         json: async () => ({
           tag: 'withdrawRequest',
+          payLink: 'https://mint.example/.well-known/lnurlp/mint',
           callback: 'https://mint.example.com/w/cb',
           minWithdrawable: 21000,
           maxWithdrawable: 21000,
-          mintPubkey: MINT_KEY
+          lnurlcash: {mintPubkey: MINT_KEY}
         })
       } as Response
     })
@@ -71,19 +98,20 @@ describe('mandatory offline-verification fields', () => {
   })
 
   it('never falls back to sending the raw k1', async () => {
-    const fetchMock = vi.fn(async (input: string | URL) => {
-      const request = new URL(input.toString())
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const request = sent(input, init)
       const k1 = request.searchParams.get('k1')
       return {
         json: async () =>
           k1
             ? {
                 tag: 'withdrawRequest',
+                payLink: 'https://mint.example/.well-known/lnurlp/mint',
                 callback: 'https://mint.example.com/w/cb',
                 k1,
                 minWithdrawable: 21000,
                 maxWithdrawable: 21000,
-                mintPubkey: MINT_KEY
+                lnurlcash: {mintPubkey: MINT_KEY}
               }
             : {status: 'ERROR', reason: 'missing k1'}
       } as Response
@@ -91,8 +119,8 @@ describe('mandatory offline-verification fields', () => {
     vi.stubGlobal('fetch', fetchMock)
     await expect(fetchNoteInfo(NOTE_URL)).rejects.toThrow()
     expect(fetchMock).toHaveBeenCalledTimes(1)
-    const sent = new URL(String(fetchMock.mock.calls[0]![0]))
-    expect(sent.searchParams.get('k1')).toBeNull()
+    const first = new URL(String(fetchMock.mock.calls[0]![0]))
+    expect(first.searchParams.get('k1')).toBeNull()
   })
 
   it('does not reveal k1 after an unknown hash response', async () => {
@@ -115,14 +143,38 @@ describe('mandatory offline-verification fields', () => {
           ({
             json: async () => ({
               tag: 'withdrawRequest',
+              payLink: 'https://mint.example/.well-known/lnurlp/mint',
               callback: 'https://mint.example.com/w/cb',
               minWithdrawable: 21000,
-              maxWithdrawable: 21000
+              maxWithdrawable: 21000,
+              lnurlcash: {}
             })
           }) as Response
       )
     )
     await expect(fetchNoteInfo(NOTE_URL)).rejects.toThrow(/mintPubkey/)
+  })
+
+  it('refuses a withdrawRequest without lnurlcash: a plain voucher, not a note', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          ({
+            json: async () => ({
+              tag: 'withdrawRequest',
+              payLink: 'https://mint.example/.well-known/lnurlp/mint',
+              callback: 'https://mint.example.com/w/cb',
+              minWithdrawable: 21000,
+              maxWithdrawable: 21000,
+              mintPubkey: MINT_KEY
+            })
+          }) as Response
+      )
+    )
+    await expect(fetchNoteInfo(NOTE_URL)).rejects.toThrow(
+      /plain LNURL-withdraw/
+    )
   })
 
   it('classifies a pending informational lookup', async () => {
@@ -157,7 +209,7 @@ describe('mandatory offline-verification fields', () => {
       vi.fn(
         async () =>
           ({
-            json: async () => ({status: 'OK', c: certificate})
+            json: async () => ({status: 'OK', c: [certificate]})
           }) as Response
       )
     )
@@ -172,7 +224,7 @@ describe('mandatory offline-verification fields', () => {
       vi.fn(
         async () =>
           ({
-            json: async () => ({status: 'OK', c: 'not-a-signature'})
+            json: async () => ({status: 'OK', c: ['not-a-signature']})
           }) as Response
       )
     )
@@ -210,7 +262,7 @@ describe('mint address identity', () => {
               callback: 'https://mint.example.com/w/cb',
               maxWithdrawable: 0,
               payLink: 'https://mint.example.com/.well-known/lnurlp/mint',
-              mintPubkey: MINT_KEY,
+              lnurlcash: {mintPubkey: MINT_KEY},
               nodePubkey: MINT_KEY
             })
           }) as Response
@@ -237,7 +289,7 @@ describe('mint address node identity', () => {
               callback: 'https://mint.example.com/w/cb',
               maxWithdrawable: 0,
               payLink: 'https://mint.example.com/.well-known/lnurlp/mint',
-              mintPubkey: MINT_KEY,
+              lnurlcash: {mintPubkey: MINT_KEY},
               ...extra
             })
           }) as Response
@@ -285,18 +337,19 @@ describe('LUD-25: cp1/ck1/cs1 dual-mode support', () => {
   const CK1_NOTE_URL = `https://mint.example.com/withdraw?k1=${ck1}&amount=21000`
 
   it('looks a ck1 note up by its public commitment (p=cp1<pk>), never its secret', async () => {
-    const fetchMock = vi.fn(async (input: string | URL) => {
-      const request = new URL(input.toString())
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const request = sent(input, init)
       expect(request.searchParams.get('k1')).toBeNull()
       expect(request.searchParams.get('h')).toBeNull()
       expect(request.searchParams.get('p')).toBe(cp1)
       return {
         json: async () => ({
           tag: 'withdrawRequest',
+          payLink: 'https://mint.example/.well-known/lnurlp/mint',
           callback: 'https://mint.example.com/w/cb',
           minWithdrawable: 21000,
           maxWithdrawable: 21000,
-          mintPubkey: MINT_KEY
+          lnurlcash: {mintPubkey: MINT_KEY}
         })
       } as Response
     })
@@ -330,18 +383,19 @@ describe('LUD-25: cp1/ck1/cs1 dual-mode support', () => {
   const CW1_NOTE_URL = `https://mint.example.com/withdraw?k1=${cw1}&amount=21000`
 
   it('looks a cw1 note up by its derived output key (p=cp1<Q>), never its secret - Q comes from the script itself, no mint round trip needed to find it', async () => {
-    const fetchMock = vi.fn(async (input: string | URL) => {
-      const request = new URL(input.toString())
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const request = sent(input, init)
       expect(request.searchParams.get('k1')).toBeNull()
       expect(request.searchParams.get('h')).toBeNull()
       expect(request.searchParams.get('p')).toBe(scriptNoteCp1)
       return {
         json: async () => ({
           tag: 'withdrawRequest',
+          payLink: 'https://mint.example/.well-known/lnurlp/mint',
           callback: 'https://mint.example.com/w/cb',
           minWithdrawable: 21000,
           maxWithdrawable: 21000,
-          mintPubkey: MINT_KEY
+          lnurlcash: {mintPubkey: MINT_KEY}
         })
       } as Response
     })
@@ -370,16 +424,17 @@ describe('LUD-25: cp1/ck1/cs1 dual-mode support', () => {
   })
 
   it('fetchNoteInfoByPubkey sends p=<value> directly', async () => {
-    const fetchMock = vi.fn(async (input: string | URL) => {
-      const request = new URL(input.toString())
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const request = sent(input, init)
       expect(request.searchParams.get('p')).toBe(cp1)
       return {
         json: async () => ({
           tag: 'withdrawRequest',
+          payLink: 'https://mint.example/.well-known/lnurlp/mint',
           callback: 'https://mint.example.com/w/cb',
           minWithdrawable: 5000,
           maxWithdrawable: 5000,
-          mintPubkey: MINT_KEY
+          lnurlcash: {mintPubkey: MINT_KEY}
         })
       } as Response
     })
@@ -405,12 +460,12 @@ describe('LUD-25: cp1/ck1/cs1 dual-mode support', () => {
   })
 
   it('rotateNoteWithHash sends p1 (not h) for a cp1 output', async () => {
-    const fetchMock = vi.fn(async (input: string | URL) => {
-      const request = new URL(input.toString())
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const request = sent(input, init)
       expect(request.searchParams.get('h')).toBeNull()
-      expect(request.searchParams.get('p1')).toBe(cp1)
+      expect(request.searchParams.getAll('p')[0]).toBe(cp1)
       return {
-        json: async () => ({status: 'OK', c: CS1})
+        json: async () => ({status: 'OK', c: [CS1]})
       } as Response
     })
     vi.stubGlobal('fetch', fetchMock)
@@ -419,12 +474,12 @@ describe('LUD-25: cp1/ck1/cs1 dual-mode support', () => {
   })
 
   it('mergeNotesWithHash sends a bearer hash output as its cp1 in p1', async () => {
-    const fetchMock = vi.fn(async (input: string | URL) => {
-      const request = new URL(input.toString())
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const request = sent(input, init)
       expect(request.searchParams.get('h')).toBeNull()
-      expect(request.searchParams.get('p1')).toBe(noteRef('b'.repeat(64)))
+      expect(request.searchParams.getAll('p')[0]).toBe(noteRef('b'.repeat(64)))
       return {
-        json: async () => ({status: 'OK', c: CS1})
+        json: async () => ({status: 'OK', c: [CS1]})
       } as Response
     })
     vi.stubGlobal('fetch', fetchMock)
@@ -436,17 +491,16 @@ describe('LUD-25: cp1/ck1/cs1 dual-mode support', () => {
   })
 
   it("splitNoteWithHash sends a bearer hash's cp1 and a cp1 as p1/p2", async () => {
-    const fetchMock = vi.fn(async (input: string | URL) => {
-      const request = new URL(input.toString())
-      expect(request.searchParams.get('p1')).toBe(noteRef('b'.repeat(64)))
-      expect(request.searchParams.get('p2')).toBe(cp1)
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const request = sent(input, init)
+      expect(request.searchParams.getAll('p')[0]).toBe(noteRef('b'.repeat(64)))
+      expect(request.searchParams.getAll('p')[1]).toBe(cp1)
       expect(request.searchParams.get('h')).toBeNull()
       expect(request.searchParams.get('h2')).toBeNull()
       return {
         json: async () => ({
           status: 'OK',
-          c: CS1,
-          c2: CS1
+          c: [CS1, CS1]
         })
       } as Response
     })
@@ -465,7 +519,8 @@ describe('LUD-25: cp1/ck1/cs1 dual-mode support', () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(
-        async () => ({json: async () => ({status: 'OK', c: cert})}) as Response
+        async () =>
+          ({json: async () => ({status: 'OK', c: [cert]})}) as Response
       )
     )
     const result = await rotateNoteWithHash(
@@ -487,10 +542,11 @@ describe('WithdrawRequestInfo.c: informational GET may already disclose one', ()
           ({
             json: async () => ({
               tag: 'withdrawRequest',
+              payLink: 'https://mint.example/.well-known/lnurlp/mint',
               callback: 'https://mint.example.com/w/cb',
               minWithdrawable: 21000,
               maxWithdrawable: 21000,
-              mintPubkey: MINT_KEY,
+              lnurlcash: {mintPubkey: MINT_KEY},
               c
             })
           }) as Response
@@ -501,7 +557,7 @@ describe('WithdrawRequestInfo.c: informational GET may already disclose one', ()
   })
 
   it('captures a cs1-encoded certificate, preserved exactly as disclosed', async () => {
-    const cert = encodeCs1WithAmount(21000, sig65(0xcd))
+    const cert = encodeCs1WithAmount(21000, sig65(0xcd), 1_800_000_000)
     vi.stubGlobal(
       'fetch',
       vi.fn(
@@ -509,11 +565,11 @@ describe('WithdrawRequestInfo.c: informational GET may already disclose one', ()
           ({
             json: async () => ({
               tag: 'withdrawRequest',
+              payLink: 'https://mint.example/.well-known/lnurlp/mint',
               callback: 'https://mint.example.com/w/cb',
               minWithdrawable: 21000,
               maxWithdrawable: 21000,
-              mintPubkey: MINT_KEY,
-              c: cert
+              lnurlcash: {mintPubkey: MINT_KEY, c: cert}
             })
           }) as Response
       )
@@ -530,11 +586,11 @@ describe('WithdrawRequestInfo.c: informational GET may already disclose one', ()
           ({
             json: async () => ({
               tag: 'withdrawRequest',
+              payLink: 'https://mint.example/.well-known/lnurlp/mint',
               callback: 'https://mint.example.com/w/cb',
               minWithdrawable: 21000,
               maxWithdrawable: 21000,
-              mintPubkey: MINT_KEY,
-              c: 'not-a-real-signature'
+              lnurlcash: {mintPubkey: MINT_KEY, c: 'not-a-real-signature'}
             })
           }) as Response
       )
@@ -551,10 +607,11 @@ describe('WithdrawRequestInfo.c: informational GET may already disclose one', ()
           ({
             json: async () => ({
               tag: 'withdrawRequest',
+              payLink: 'https://mint.example/.well-known/lnurlp/mint',
               callback: 'https://mint.example.com/w/cb',
               minWithdrawable: 21000,
               maxWithdrawable: 21000,
-              mintPubkey: MINT_KEY
+              lnurlcash: {mintPubkey: MINT_KEY}
             })
           }) as Response
       )
@@ -585,15 +642,15 @@ describe('rotateNote/splitNote/mergeNotes: pub/sig outputs never silently downgr
 
   const okResponse = () =>
     ({
-      json: async () => ({status: 'OK', c: CS1})
+      json: async () => ({status: 'OK', c: [CS1]})
     }) as Response
 
   it('rotateNote reissues a ck1 input as a pubkey-bound output when a provider is configured', async () => {
     configurePubkeySecretProvider(() => ck1)
-    const fetchMock = vi.fn(async (input: string | URL) => {
-      const request = new URL(input.toString())
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const request = sent(input, init)
       expect(request.searchParams.get('h')).toBeNull()
-      expect(request.searchParams.get('p1')).toBe(cp1FromCk1(ck1))
+      expect(request.searchParams.getAll('p')[0]).toBe(cp1FromCk1(ck1))
       return okResponse()
     })
     vi.stubGlobal('fetch', fetchMock)
@@ -625,9 +682,9 @@ describe('rotateNote/splitNote/mergeNotes: pub/sig outputs never silently downgr
 
   it('rotateNote falls back to the legacy provider when no pubkey provider is configured', async () => {
     configureSecretProvider(() => 'f'.repeat(64))
-    const fetchMock = vi.fn(async (input: string | URL) => {
-      const request = new URL(input.toString())
-      expect(request.searchParams.get('p1')).toBe(
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const request = sent(input, init)
+      expect(request.searchParams.getAll('p')[0]).toBe(
         noteRef(hashK1('f'.repeat(64)))
       )
       return okResponse()
@@ -639,9 +696,9 @@ describe('rotateNote/splitNote/mergeNotes: pub/sig outputs never silently downgr
 
   it('rotateNote never upgrades a legacy input to pub/sig, even with a provider configured', async () => {
     configurePubkeySecretProvider(() => ck1)
-    const fetchMock = vi.fn(async (input: string | URL) => {
-      const request = new URL(input.toString())
-      expect(request.searchParams.get('p1')).toBe(
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const request = sent(input, init)
+      expect(request.searchParams.getAll('p')[0]).toBe(
         noteRef(hashK1('f'.repeat(64)))
       )
       return okResponse()
@@ -656,18 +713,17 @@ describe('rotateNote/splitNote/mergeNotes: pub/sig outputs never silently downgr
 
   it('splitNote prefers pubkey outputs only when every input is ck1-shaped', async () => {
     configurePubkeySecretProvider(() => ck1)
-    const fetchMock = vi.fn(async (input: string | URL) => {
-      const request = new URL(input.toString())
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const request = sent(input, init)
       // mixed batch (one bearer k1 among the inputs) - stays bearer
-      const p1 = request.searchParams.get('p1')!
-      const p2 = request.searchParams.get('p2')!
+      const p1 = request.searchParams.getAll('p')[0]!
+      const p2 = request.searchParams.getAll('p')[1]!
       expect(isCp1(p1) && isCp1(p2)).toBe(true)
       expect([p1, p2]).not.toContain(cp1FromCk1(ck1))
       return {
         json: async () => ({
           status: 'OK',
-          c: CS1,
-          c2: CS1
+          c: [CS1, CS1]
         })
       } as Response
     })
@@ -682,9 +738,9 @@ describe('rotateNote/splitNote/mergeNotes: pub/sig outputs never silently downgr
 
   it('mergeNotes prefers a pubkey output when every input is ck1-shaped', async () => {
     configurePubkeySecretProvider(() => ck1)
-    const fetchMock = vi.fn(async (input: string | URL) => {
-      const request = new URL(input.toString())
-      expect(request.searchParams.get('p1')).toBe(cp1FromCk1(ck1))
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const request = sent(input, init)
+      expect(request.searchParams.getAll('p')[0]).toBe(cp1FromCk1(ck1))
       return okResponse()
     })
     vi.stubGlobal('fetch', fetchMock)
@@ -697,13 +753,13 @@ describe('rotateNote/splitNote/mergeNotes: pub/sig outputs never silently downgr
 
   it('plain: splitNote skips the pubkey provider and sends short-form hashes', async () => {
     configurePubkeySecretProvider(() => ck1)
-    const fetchMock = vi.fn(async (input: string | URL) => {
-      const request = new URL(input.toString())
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const request = sent(input, init)
       const short = hashK1('f'.repeat(64))
-      expect(request.searchParams.get('p1')).toBe(short)
-      expect(request.searchParams.get('p2')).toBe(short)
+      expect(request.searchParams.getAll('p')[0]).toBe(short)
+      expect(request.searchParams.getAll('p')[1]).toBe(short)
       return {
-        json: async () => ({status: 'OK', c: CS1, c2: CS1})
+        json: async () => ({status: 'OK', c: [CS1, CS1]})
       } as Response
     })
     vi.stubGlobal('fetch', fetchMock)
@@ -719,9 +775,9 @@ describe('rotateNote/splitNote/mergeNotes: pub/sig outputs never silently downgr
 
   it('plain: mergeNotes skips the pubkey provider and sends a short-form hash', async () => {
     configurePubkeySecretProvider(() => ck1)
-    const fetchMock = vi.fn(async (input: string | URL) => {
-      const request = new URL(input.toString())
-      expect(request.searchParams.get('p1')).toBe(hashK1('f'.repeat(64)))
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const request = sent(input, init)
+      expect(request.searchParams.getAll('p')[0]).toBe(hashK1('f'.repeat(64)))
       return okResponse()
     })
     vi.stubGlobal('fetch', fetchMock)
@@ -746,15 +802,15 @@ describe('upgradeNote: the explicit, holder-initiated plain -> pub/sig action', 
 
   const okResponse = () =>
     ({
-      json: async () => ({status: 'OK', c: CS1})
+      json: async () => ({status: 'OK', c: [CS1]})
     }) as Response
 
   it('reissues a plain legacy secret as a ck1, unlike an ordinary rotate', async () => {
     configurePubkeySecretProvider(() => ck1)
-    const fetchMock = vi.fn(async (input: string | URL) => {
-      const request = new URL(input.toString())
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const request = sent(input, init)
       expect(request.searchParams.get('h')).toBeNull()
-      expect(request.searchParams.get('p1')).toBe(cp1FromCk1(ck1))
+      expect(request.searchParams.getAll('p')[0]).toBe(cp1FromCk1(ck1))
       return okResponse()
     })
     vi.stubGlobal('fetch', fetchMock)
@@ -790,10 +846,10 @@ describe('upgradeNote: the explicit, holder-initiated plain -> pub/sig action', 
 
 describe('short-form variants', () => {
   const h = 'b'.repeat(64)
-  const okBody = {status: 'OK', c: CS1, c2: CS1}
+  const okBody = {status: 'OK', c: [CS1, CS1]}
   const capture = (seen: URL[], body: object) =>
-    vi.fn(async (input: string | URL) => {
-      seen.push(new URL(input.toString()))
+    vi.fn(async (input: string | URL, init?: RequestInit) => {
+      seen.push(sent(input, init))
       return {json: async () => body} as Response
     })
 
@@ -804,8 +860,8 @@ describe('short-form variants', () => {
     await rotateNoteWithHashShort(cb, K1, h)
     await mergeNotesWithHashShort(cb, [K1], h)
     await splitNoteWithHashShort(cb, [K1], 1000, h, h.replace(/b/g, 'c'))
-    expect(seen.map(u => u.searchParams.get('p1'))).toEqual([h, h, h])
-    expect(seen[2]!.searchParams.get('p2')).toBe('c'.repeat(64))
+    expect(seen.map(u => u.searchParams.getAll('p')[0])).toEqual([h, h, h])
+    expect(seen[2]!.searchParams.getAll('p')[1]).toBe('c'.repeat(64))
   })
 
   it('look a note up by its short form, or by its cp1 by default', async () => {
@@ -814,14 +870,241 @@ describe('short-form variants', () => {
       'fetch',
       capture(seen, {
         tag: 'withdrawRequest',
+        payLink: 'https://mint.example/.well-known/lnurlp/mint',
         callback: 'https://mint.example.com/w/cb',
         minWithdrawable: 1000,
         maxWithdrawable: 1000,
-        mintPubkey: MINT_KEY
+        lnurlcash: {mintPubkey: MINT_KEY}
       })
     )
     await fetchNoteInfoByHash('https://mint.example.com/w', h)
     await fetchNoteInfoByHashShort('https://mint.example.com/w', h)
     expect(seen.map(u => u.searchParams.get('p'))).toEqual([noteRef(h), h])
+  })
+})
+
+describe('LUD-25 as of luds fd80cdd', () => {
+  const PAY_LINK = 'https://mint.example/.well-known/lnurlp/mint'
+  const respond = (body: unknown) =>
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({json: async () => body}) as Response)
+    )
+  const note = (value: number, extra: Record<string, unknown> = {}) => ({
+    tag: 'withdrawRequest',
+    callback: 'https://mint.example.com/withdraw/cb',
+    minWithdrawable: value,
+    maxWithdrawable: value,
+    payLink: PAY_LINK,
+    lnurlcash: {mintPubkey: MINT_KEY},
+    ...extra
+  })
+
+  it('reads a note worth 0 as gone: burned, or a melt in flight', async () => {
+    respond(note(0))
+    const info = await fetchNoteInfo(NOTE_URL)
+    expect(isEmptyNote(info)).toBe(true)
+    expect(info.c).toBeUndefined()
+    await expect(probeBurnedNote(NOTE_URL)).resolves.toBe('gone')
+    await expect(
+      settleNote('https://mint.example.com/withdraw', K1, 21000, undefined)
+    ).rejects.toThrow(NoteEmptyError)
+  })
+
+  it('still reads a live note as live', async () => {
+    respond(note(21000))
+    await expect(probeBurnedNote(NOTE_URL)).resolves.toBe('live')
+  })
+
+  it('refuses a withdrawRequest without a payLink', async () => {
+    respond(note(21000, {payLink: undefined}))
+    await expect(fetchNoteInfo(NOTE_URL)).rejects.toThrow(/payLink/)
+    respond(note(21000, {payLink: 'ftp://mint.example/x'}))
+    await expect(fetchNoteInfo(NOTE_URL)).rejects.toThrow(/payLink/)
+  })
+
+  it('reads the exact reasons, and older wordings after them', () => {
+    const read = (reason: string) => classifyNoteError(new ServiceError(reason))
+    expect(read('unknown note')).toBeInstanceOf(NoteUnknownError)
+    expect(read('Unknown note.')).toBeInstanceOf(NoteUnknownError)
+    expect(read('already in use')).toBeInstanceOf(NoteSpentError)
+    expect(read('Note already spent.')).toBeInstanceOf(NoteSpentError)
+    expect(read('pending')).toBeInstanceOf(PendingNoteError)
+    // free text says nothing about the note
+    expect(read('Output already in use.')).toBeInstanceOf(ServiceError)
+    expect(read('try later')).toBeInstanceOf(ServiceError)
+  })
+
+  it('refuses a split amount that is not positive whole msat before sending anything', async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    for (const amount of [0, -1000, 1000.5]) {
+      await expect(
+        splitNoteWithHash(
+          'https://mint.example.com/withdraw/cb',
+          [K1],
+          amount,
+          hashK1('b'.repeat(64)),
+          hashK1('c'.repeat(64))
+        )
+      ).rejects.toThrow(/whole number of msat/)
+    }
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it("returns a melt's verify and follows it", async () => {
+    respond({status: 'OK', verify: 'https://mint.example.com/v/tok'})
+    await expect(
+      meltNote('https://mint.example.com/withdraw/cb', K1, 'lnbc1')
+    ).resolves.toEqual({
+      verify: 'https://mint.example.com/v/tok',
+      pr: undefined
+    })
+
+    respond({status: 'OK', settled: false, preimage: null, pr: 'lnbc1'})
+    await expect(
+      fetchMeltState('https://mint.example.com/v/tok')
+    ).resolves.toEqual({state: 'inFlight'})
+
+    const preimage = '11'.repeat(32)
+    respond({status: 'OK', settled: true, preimage, pr: 'lnbc1'})
+    await expect(
+      fetchMeltState('https://mint.example.com/v/tok')
+    ).resolves.toEqual({state: 'settled', preimage})
+
+    respond({status: 'ERROR', reason: 'Not found'})
+    await expect(
+      fetchMeltState('https://mint.example.com/v/tok')
+    ).resolves.toEqual({state: 'failed'})
+  })
+
+  it("refuses a settled verify whose preimage is not this melt's", async () => {
+    const preimage = 'cd'.repeat(32)
+    const invoiceFor = (paymentHashHex: string): string => {
+      const hashWords = bech32.toWords(hexToBytes(paymentHashHex))
+      return bech32.encode(
+        'lnbc',
+        [
+          ...new Array(7).fill(0),
+          1,
+          Math.floor(hashWords.length / 32),
+          hashWords.length % 32,
+          ...hashWords,
+          ...new Array(104).fill(0)
+        ],
+        2048
+      )
+    }
+    const pr = invoiceFor(bytesToHex(sha256(hexToBytes(preimage))))
+    respond({status: 'OK', settled: true, preimage, pr})
+    await expect(
+      fetchMeltState('https://mint.example.com/v/tok', pr)
+    ).resolves.toEqual({state: 'settled', preimage})
+    const other = invoiceFor('ab'.repeat(32))
+    await expect(
+      fetchMeltState('https://mint.example.com/v/tok', other)
+    ).rejects.toThrow(/different payment/)
+  })
+
+  it('drops a verify the wallet would not fetch', async () => {
+    respond({status: 'OK', verify: 'http://attacker.example/v'})
+    await expect(
+      meltNote('https://mint.example.com/withdraw/cb', K1, 'lnbc1')
+    ).resolves.toEqual({verify: undefined, pr: undefined})
+  })
+
+  it('reads anything else at a verify as no answer', () => {
+    expect(() => parseMeltVerify({status: 'OK'})).toThrow(/unexpected/)
+    expect(() =>
+      parseMeltVerify({status: 'ERROR', reason: 'rate limited'})
+    ).toThrow(ServiceError)
+  })
+})
+
+describe('swaps are one form-encoded POST (luds 67fbf61)', () => {
+  const CB = 'https://mint.example.com/withdraw/cb'
+  const capture = (body: unknown) => {
+    const calls: {url: URL; method: string; body: URLSearchParams}[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL, init?: RequestInit) => {
+        calls.push({
+          url: new URL(input.toString()),
+          method: init?.method ?? 'GET',
+          body: new URLSearchParams(
+            typeof init?.body === 'string' ? init.body : ''
+          )
+        })
+        return {json: async () => body} as Response
+      })
+    )
+    return calls
+  }
+  const ck1Of = (fill: number) => {
+    const {pubkeyXOnly, signature} = signNoteOwnership(
+      new Uint8Array(32).fill(fill),
+      'mint.example.com'
+    )
+    return encodeCk1(pubkeyXOnly, signature)
+  }
+
+  it('sends every k1, p and amount in the body, none in the URL', async () => {
+    const outs = [ck1Of(1), ck1Of(2), ck1Of(3)].map(k => cp1FromCk1(k)!)
+    const calls = capture({status: 'OK', c: [CS1, CS1, CS1]})
+    const result = await swapNotesWithHash(
+      CB,
+      [K1, 'b'.repeat(64)],
+      outs,
+      [3000, 2500]
+    )
+    expect(result.signatures).toEqual([CS1, CS1, CS1])
+    const [call] = calls
+    expect(call!.method).toBe('POST')
+    expect([...call!.url.searchParams]).toEqual([])
+    expect(call!.body.getAll('k1')).toEqual([K1, 'b'.repeat(64)])
+    expect(call!.body.getAll('p')).toEqual(outs)
+    expect(call!.body.getAll('amount')).toEqual(['3000', '2500'])
+  })
+
+  it('refuses an amount count that is not one fewer than the outputs', async () => {
+    const calls = capture({status: 'OK', c: [CS1]})
+    await expect(
+      swapNotesWithHash(CB, [K1], [hashK1('b'.repeat(64))], [1000])
+    ).rejects.toThrow(/one fewer amount/)
+    await expect(swapNotesWithHash(CB, [K1], [], [])).rejects.toThrow(
+      /at least one/
+    )
+    expect(calls).toHaveLength(0)
+  })
+
+  it('wants a certificate per key-path output, by its index in c', async () => {
+    const out = cp1FromCk1(ck1Of(4))!
+    capture({status: 'OK', c: [CS1]})
+    await expect(
+      splitNoteWithHash(CB, [K1], 1000, hashK1('b'.repeat(64)), out)
+    ).rejects.toBeInstanceOf(AmbiguousMintError)
+  })
+
+  it('a split amount may carry a msat remainder', async () => {
+    const calls = capture({status: 'OK', c: [CS1, CS1]})
+    await splitNoteWithHash(
+      CB,
+      [K1],
+      1500,
+      hashK1('b'.repeat(64)),
+      hashK1('c'.repeat(64))
+    )
+    expect(calls[0]!.body.getAll('amount')).toEqual(['1500'])
+  })
+
+  it('a melt stays a GET, its k1 and pr in the query', async () => {
+    const calls = capture({
+      status: 'OK',
+      verify: 'https://mint.example.com/v/x'
+    })
+    await meltNote(CB, K1, 'lnbc1')
+    expect(calls[0]!.method).toBe('GET')
+    expect(calls[0]!.url.searchParams.get('k1')).toBe(K1)
+    expect(calls[0]!.url.searchParams.get('pr')).toBe('lnbc1')
   })
 })

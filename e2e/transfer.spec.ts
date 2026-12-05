@@ -21,6 +21,9 @@ const INVOICE = 'lnbcmocktransfer'
 const SOURCE_MINT_PUBKEY = bytesToHex(
   secp256k1.getPublicKey(new Uint8Array(32).fill(9), true)
 )
+const DEST_MINT_PUBKEY = bytesToHex(
+  secp256k1.getPublicKey(new Uint8Array(32).fill(10), true)
+)
 
 // cross-origin from the dev server, so the browser needs CORS headers to
 // hand the body to the wallet
@@ -50,7 +53,8 @@ const mockSourceMint = async (page: Page) => {
         minWithdrawable: AMOUNT_MSAT,
         maxWithdrawable: AMOUNT_MSAT,
         defaultDescription: 'test note',
-        mintPubkey: SOURCE_MINT_PUBKEY
+        payLink: `${SOURCE}/.well-known/lnurlp/mint`,
+        lnurlcash: {mintPubkey: SOURCE_MINT_PUBKEY}
       })
     }
     if (url.pathname === '/w/cb') {
@@ -65,8 +69,9 @@ const mockSourceMint = async (page: Page) => {
   return state
 }
 
-// the recipient's mint: a registered username's payRequest - a
-// withdrawLink, no commentAllowed - and its pay callback
+// the recipient's mint: a registered username's payRequest - its mint's
+// lnurlcash object (withdrawLink and mintPubkey), no commentAllowed - and
+// its pay callback
 const mockDestinationAddress = async (
   page: Page,
   source: {melted: string | null},
@@ -88,7 +93,7 @@ const mockDestinationAddress = async (
           ],
           ['text/identifier', ADDRESS]
         ]),
-        withdrawLink: `${DEST}/w`
+        lnurlcash: {withdrawLink: `${DEST}/w`, mintPubkey: DEST_MINT_PUBKEY}
       })
     }
     if (url.pathname === '/p/alice') {
@@ -123,11 +128,19 @@ const receiveSourceNote = async (page: Page) => {
   await expect(page.locator('.bearer-card')).toHaveCount(1)
 }
 
+// the address names its mint's signing key (lnurlcash.mintPubkey, luds
+// 67fbf61): the first time the wallet sees it, it asks to trust it
+const trustDestinationMint = async (page: Page) => {
+  await expect(page.getByText(DEST_MINT_PUBKEY)).toBeVisible()
+  await page.getByRole('button', {name: 'Trust this mint'}).click()
+}
+
 const transferToAddress = async (page: Page) => {
   await page.locator('.bearer-card').first().click()
   await page.locator('.transfer-btn').click()
   await page.getByPlaceholder('lnurl1... or mint@example.com').fill(ADDRESS)
   await page.getByRole('button', {name: 'Look up mint'}).click()
+  await trustDestinationMint(page)
   await expect(
     page.getByRole('heading', {name: /to a Lightning Address/})
   ).toBeVisible()
@@ -191,6 +204,7 @@ test.describe('Transfer to a Lightning Address', () => {
     await page.locator('.bearer-card').first().click()
     await page.locator('.transfer-btn').click()
     await page.getByRole('button', {name: ADDRESS}).click()
+    await trustDestinationMint(page)
     await expect(
       page.getByText(`to ${ADDRESS}? It lands as a note`)
     ).toBeVisible()

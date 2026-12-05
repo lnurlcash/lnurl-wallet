@@ -49,11 +49,25 @@ const formatLnurlResponse = (response: unknown): string => {
   if (typeof b.defaultDescription === 'string') {
     lines.push(`Description: ${b.defaultDescription}`)
   }
-  if (typeof b.withdrawLink === 'string') {
-    lines.push(`Withdraw link (LUD-25): ${b.withdrawLink}`)
+  // LUD-25/26 fields live in one lnurlcash object (luds 67fbf61)
+  const cash = (
+    b.lnurlcash && typeof b.lnurlcash === 'object' ? b.lnurlcash : {}
+  ) as Record<string, any>
+  if (typeof cash.withdrawLink === 'string') {
+    lines.push(`Withdraw link (LUD-25): ${cash.withdrawLink}`)
   }
-  if (typeof b.mintPubkey === 'string')
-    lines.push(`Mint pubkey: ${b.mintPubkey}`)
+  if (typeof cash.mintPubkey === 'string')
+    lines.push(`Mint pubkey: ${cash.mintPubkey}`)
+  if (
+    cash.fees &&
+    typeof cash.fees.base_msat === 'number' &&
+    typeof cash.fees.ppm === 'number'
+  ) {
+    lines.push(`Mint fees: ${cash.fees.base_msat} msat + ${cash.fees.ppm} ppm`)
+  }
+  if (typeof cash.credit === 'number') {
+    lines.push(`Quoted credit: ${cash.credit} msat`)
+  }
   if (typeof b.commentAllowed === 'number') {
     lines.push(`Comment allowed: ${b.commentAllowed} characters`)
   }

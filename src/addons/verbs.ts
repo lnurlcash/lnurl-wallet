@@ -219,7 +219,7 @@ export const VERBS: Record<string, VerbHandler> = {
           bearer.amount,
           signature,
           bearer.mintPubkey
-        )
+        ) !== null
       : false
     // the burn already landed server-side (the mutation above returned
     // OK) - this wallet's own copy of the old secret is now worthless

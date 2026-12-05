@@ -23,7 +23,10 @@ const PAY_REQUEST = {
     maxSendable: 200000000,
     metadata:
       '[["text/plain", "Mint an lnurlcash bearer note on mint.lnurlcash.com"], ["text/identifier", "dni2@mint.lnurlcash.com"], ["text/cpub", "cx15qwmqamrkyd0tkr8aawvkgdhpl0cw44sc5uealh9lpddqvtj22fy50dxfr082vy9h3wwq0f22gefdaprkuq9ap9qekfcn454dwg5nwc5rf47n:6"], ["text/plain", "Mint fees: 3000,2000"]]',
-    withdrawLink: 'https://mint.lnurlcash.com/w',
+    lnurlcash: {
+      withdrawLink: 'https://mint.lnurlcash.com/w',
+      fees: {base_msat: 3000, ppm: 2000}
+    },
     commentAllowed: 64,
     allowsNostr: true,
     nostrPubkey:
@@ -40,6 +43,7 @@ describe('lnurlTools: a real payRequest with LUD-06 metadata + Nostr zaps', () =
         'Callback: https://mint.lnurlcash.com/p/dni2',
         'Sendable: 14 - 200,000 sats',
         'Withdraw link (LUD-25): https://mint.lnurlcash.com/w',
+        'Mint fees: 3000 msat + 2000 ppm',
         'Comment allowed: 64 characters',
         'Nostr zaps (NIP-57): allowed (pubkey 81559e260ef446c3adb3824f3f15f895979c28d9c1448d284348f7df4bc8fd93)'
       ].join('\n')

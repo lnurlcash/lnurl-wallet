@@ -1,12 +1,12 @@
 // LUD-26's "Internal transfer": a WALLET holding a note on the same SERVICE
 // as a registered Lightning Address may pay it without Lightning, by sending
-// the note itself to the address's payRequest `callback` - `amount` (the
-// note's full value) and `k1` (its spend) - instead of asking for an
-// invoice. The SERVICE handles the spend as a rotate whose resulting note it
+// the note itself to the address's payRequest `callback` - a form-encoded
+// POST of `amount` (the note's full value, msat remainder included) and
+// `k1` (its spend; luds 67fbf61) - instead of asking for an invoice. The SERVICE handles the spend as a rotate whose resulting note it
 // picks: it burns the note and credits its full value, free of fees, to the
 // payee's share's next unused note, which the payer never learns. The two
-// are the same mint when the payRequest's `withdrawLink` is on the note's
-// own domain; anywhere else this would hand a bearer secret to a SERVICE
+// are the same mint when the payRequest's `lnurlcash.withdrawLink` is on
+// the note's own domain and it is no mint payRequest; anywhere else this would hand a bearer secret to a SERVICE
 // that does not hold the note, so it is refused before anything is sent.
 //
 // To pay part of a note, or several notes at once, the wallet first splits
@@ -16,17 +16,24 @@
 // way, and the caller keeps them as notes until a lookup says otherwise.
 import {parseReadableUrl} from './parseUrl'
 import {serverOf} from './urls'
-import {AmbiguousMintError, AmbiguousMutationError} from './errors'
+import {
+  AmbiguousMintError,
+  AmbiguousMutationError,
+  NoteEmptyError,
+  classifyNoteError
+} from './errors'
 import {serviceDomainOf} from './branchDerivation'
 import {isCk1, isPubkeyCommitment} from './recoverableNotes'
 import {lnurlFetch} from './net'
+import {canUseMintComment} from './fees'
 import {
   mergeNotesWithHash,
   splitNoteWithHash,
   generateOutputSecret,
   disclosedValue,
   fetchNoteInfoByHash,
-  fetchNoteInfoByPubkey
+  fetchNoteInfoByPubkey,
+  isEmptyNote
 } from './request'
 
 // what of a payee's payRequest an internal transfer needs
@@ -39,13 +46,15 @@ export type InternalTransferPayee = {
 }
 
 // whether a payRequest is a registered LUD-26 Lightning Address: it carries
-// its mint's withdrawLink, but - unlike the mint's own payRequest, whose
-// comment names the note to mint - MUST NOT set commentAllowed, since the
-// SERVICE picks the note it credits
+// its mint's lnurlcash object, but is no mint payRequest - the mint's own
+// takes a comment of at least 64 naming the note to mint, while an address
+// MUST NOT set commentAllowed, since the SERVICE picks the note it credits
 export const isRegisteredAddress = (payee: {
   withdrawLink?: string
   commentAllowed?: number
-}): boolean => !!payee.withdrawLink && !payee.commentAllowed
+}): boolean =>
+  !!payee.withdrawLink &&
+  !canUseMintComment({commentAllowed: payee.commentAllowed})
 
 const domainOfUrl = (url: string): string =>
   serviceDomainOf(url.replace(/^lnurlw:/i, 'https:'))
@@ -82,9 +91,10 @@ const assertSameMint = (payee: InternalTransferPayee, noteUrl: string) => {
 }
 
 // Sends one whole note, worth exactly `amountMsat`, to the payee. A refusal
-// is the SERVICE's answer (classified as for any spend - "already in use"
-// is the note already spent); a lost answer is ambiguous, and the note may
-// already be the payee's.
+// is the SERVICE's answer, classified as for any spend (classifyNoteError:
+// "already in use" is the note already spent, "unknown note" one the
+// SERVICE never credited, "pending" one mid-melt); a lost answer is
+// ambiguous, and the note may already be the payee's.
 export const sendNoteInternally = async (
   payee: InternalTransferPayee,
   noteUrl: string,
@@ -93,10 +103,15 @@ export const sendNoteInternally = async (
 ): Promise<void> => {
   assertSameMint(payee, noteUrl)
   assertSendable(payee, amountMsat)
-  const url = parseReadableUrl(payee.callback)
-  url.searchParams.set('amount', String(amountMsat))
-  url.searchParams.set('k1', k1)
-  const body = await lnurlFetch(url)
+  let body: any
+  try {
+    body = await lnurlFetch(parseReadableUrl(payee.callback), 'POST', [
+      ['amount', String(amountMsat)],
+      ['k1', k1]
+    ])
+  } catch (err) {
+    throw classifyNoteError(err as Error)
+  }
   if (body?.status !== 'OK') {
     throw new AmbiguousMintError(
       'The service did not confirm the transfer - the note may already be spent.'
@@ -105,9 +120,8 @@ export const sendNoteInternally = async (
 }
 
 export type InternalTransferResult = {
-  // what the payee was credited: `amountMsat`, or for several notes paid
-  // whole the merged note's value, which a fee-charging mint's merge refund
-  // may have raised
+  // what the payee was credited: the value of the note sent, which a free
+  // swap makes exactly `amountMsat`
   paidMsat: number
   // a split's change, this wallet's own new note
   change?: string
@@ -193,6 +207,7 @@ const sendKept = async (
     const info = isPubkeyCommitment(ref)
       ? await fetchNoteInfoByPubkey(withdrawLink, ref)
       : await fetchNoteInfoByHash(withdrawLink, ref)
+    if (isEmptyNote(info)) throw new NoteEmptyError()
     await sendNoteInternally(payee, callback, output, info.maxWithdrawable)
     return {paidMsat: info.maxWithdrawable, ...extra}
   } catch (err) {

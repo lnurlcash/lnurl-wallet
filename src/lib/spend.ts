@@ -21,7 +21,7 @@ import {sha256} from '@noble/hashes/sha2.js'
 import {schnorr} from '@noble/curves/secp256k1.js'
 import {bytesToHex, hexToBytes, utf8ToBytes} from '@noble/hashes/utils.js'
 import {encodeCp1, tapLeafHash, taprootTweakPubkey} from './recoverableNotes'
-import {fromLud17} from './urls'
+import {fromBech32Lnurl, fromLud17, isBech32Lnurl} from './urls'
 
 export const TAPLEAF_VERSION = 0xc0
 export const KEY_PATH_LOCKTIME = 0
@@ -33,16 +33,22 @@ export const NUMS_H = hexToBytes(
   '50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0'
 )
 
-// The domain a spend of a note at `value` is bound to: the bare, lowercase
-// hostname of a note URL (lnurlw://, https://, or bech32-decoded) or a
-// mint's server URL - never its scheme or port, same as lnurl-mint's own
-// check (config.spend_domains).
+// The domain a spend of a note at `value` is bound to, and the one string
+// LUD-25 certificates sign and LUD-26 hashes into S: the host of a note URL
+// (lnurlw://, https://, or bech32-encoded) or a mint's server URL,
+// lowercased, in A-label (punycode) form, without port, userinfo or
+// trailing dot (luds fd80cdd).
 export const spendDomainOf = (value: string): string => {
-  const expanded = fromLud17(value.trim())
+  const trimmed = value.trim()
+  const expanded = isBech32Lnurl(trimmed)
+    ? (fromBech32Lnurl(trimmed) ?? '')
+    : fromLud17(trimmed)
+  // https:// whatever the scheme: only a special scheme gets the WHATWG
+  // host parser's IDNA and lowercasing, and only the host is kept anyway
   const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(expanded)
-    ? expanded
+    ? expanded.replace(/^[a-z][a-z0-9+.-]*:\/\//i, 'https://')
     : `https://${expanded}`
-  const host = new URL(candidate).hostname.toLowerCase()
+  const host = new URL(candidate).hostname.toLowerCase().replace(/\.$/, '')
   if (!host) throw new Error('A spend domain needs a hostname.')
   return host
 }

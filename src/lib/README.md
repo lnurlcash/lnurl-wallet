@@ -12,6 +12,12 @@ Version 0.14 replaces the separate `lnurlcash-kit` 0.13 implementation under a
 new scoped package name. Existing consumers should read
 [MIGRATION-0.14.md](./MIGRATION-0.14.md) before upgrading.
 
+Version 0.22 follows LUD-25 and LUD-26 as of luds `b071263`
+(lnurlcash-conformance 0.19.0): the `lnurlcash` object, swaps as one POST,
+fees only on minting with a quoted credit, msat amounts, timed certificates,
+notes worth 0 once gone, melt `verify` and tagged-hash address proofs. Read
+[MIGRATION-0.22.md](./MIGRATION-0.22.md) before upgrading.
+
 ## Install
 
 ```sh

@@ -1,12 +1,13 @@
 import {afterEach, describe, expect, it, vi} from 'vitest'
 import {schnorr} from '@noble/curves/secp256k1.js'
-import {sha256} from '@noble/hashes/sha2.js'
 import {hexToBytes, utf8ToBytes} from '@noble/hashes/utils.js'
 import {HDKey} from '@scure/bip32'
 import {
   registerUsername,
   updateUsername,
   unregisterUsername,
+  checkCx1,
+  isValidUsername,
   scanForAddressNotes,
   resolveScanStartIndex
 } from './addresses'
@@ -46,13 +47,16 @@ const stubService = (answer: unknown = {status: 'OK'}) => {
   return sent
 }
 
-// the proof the SERVICE checks: BIP-340 by the share key over sha256(message)
-const verifies = (sigHex: string, message: string, node: HDKey) =>
-  schnorr.verify(
+// the proof the SERVICE checks: BIP-340 by the share key over
+// tagged_hash("LNURLcash/<action>", message)
+const verifies = (sigHex: string, tagged: string, node: HDKey) => {
+  const [tag, message] = tagged.split(/ (.*)/s) as [string, string]
+  return schnorr.verify(
     hexToBytes(sigHex),
-    sha256(utf8ToBytes(message)),
+    schnorr.utils.taggedHash(tag, utf8ToBytes(message)),
     cx1PubkeyXOnly(cx1Of(node))
   )
+}
 
 describe('registerUsername', () => {
   it('POSTs the cx1 and a register proof by its share key, form-encoded', async () => {
@@ -72,7 +76,7 @@ describe('registerUsername', () => {
     expect(
       verifies(
         form.get('sig')!,
-        `LNURLcash:register:mint.example.com:alice:${cx1}`,
+        `LNURLcash/register mint.example.com:alice:${cx1}`,
         node
       )
     ).toBe(true)
@@ -122,14 +126,14 @@ describe('updateUsername', () => {
     expect(
       verifies(
         form.get('sig')!,
-        `LNURLcash:update:mint.example.com:alice:${cx1}`,
+        `LNURLcash/update mint.example.com:alice:${cx1}`,
         current
       )
     ).toBe(true)
     expect(
       verifies(
         form.get('newsig')!,
-        `LNURLcash:register:mint.example.com:alice:${cx1}`,
+        `LNURLcash/register mint.example.com:alice:${cx1}`,
         next
       )
     ).toBe(true)
@@ -160,7 +164,7 @@ describe('unregisterUsername', () => {
     expect(
       verifies(
         form.get('sig')!,
-        'LNURLcash:unregister:mint.example.com:alice',
+        'LNURLcash/unregister mint.example.com:alice',
         node
       )
     ).toBe(true)
@@ -171,6 +175,54 @@ describe('unregisterUsername', () => {
     await expect(
       unregisterUsername(SERVER, 'alice', shareNode(0).privateKey!)
     ).rejects.toThrow(/Invalid ownership signature/)
+  })
+})
+
+describe('usernames (luds 67fbf61)', () => {
+  it('are a-z0-9-_. only, and not the mint', () => {
+    for (const ok of ['alice', 'a.b-c_d', '0x']) {
+      expect(isValidUsername(ok)).toBe(true)
+    }
+    for (const bad of ['eve+label', 'é', 'a b', '', 'mint', '_', 'MINT']) {
+      expect(isValidUsername(bad)).toBe(false)
+    }
+  })
+
+  it('refuses one locally, before sending a proof', async () => {
+    const sent = stubService()
+    const node = shareNode(0)
+    await expect(
+      registerUsername(SERVER, 'eve+label', cx1Of(node), node.privateKey!)
+    ).rejects.toThrow(/username/)
+    expect(sent).toHaveLength(0)
+  })
+})
+
+describe('checkCx1', () => {
+  const share = cx1Of(shareNode(0))
+
+  it('GETs mint?cx1= and reads the username of a registered or held share', async () => {
+    const sent = stubService({status: 'OK', username: 'alice'})
+    await expect(checkCx1(SERVER, share)).resolves.toEqual({
+      state: 'registered',
+      username: 'alice'
+    })
+    expect(sent[0]!.url.pathname).toBe('/.well-known/lnurlp/mint')
+    expect(sent[0]!.url.searchParams.get('cx1')).toBe(encodeCx1(share))
+  })
+
+  it('reads cx1 already used, unknown cx1, and a SERVICE without the check', async () => {
+    stubService({status: 'ERROR', reason: 'cx1 already used'})
+    await expect(checkCx1(SERVER, share)).resolves.toEqual({state: 'used'})
+    stubService({status: 'ERROR', reason: 'unknown cx1'})
+    await expect(checkCx1(SERVER, share)).resolves.toEqual({state: 'unknown'})
+    stubService({tag: 'payRequest', callback: 'https://x/cb'})
+    await expect(checkCx1(SERVER, share)).resolves.toEqual({state: 'unknown'})
+  })
+
+  it('throws on any other answer, to be retried', async () => {
+    stubService({status: 'ERROR', reason: 'rate limited'})
+    await expect(checkCx1(SERVER, share)).rejects.toThrow(/rate limited/)
   })
 })
 
@@ -189,10 +241,11 @@ describe('scanForAddressNotes', () => {
           return {
             json: async () => ({
               tag: 'withdrawRequest',
+              payLink: 'https://mint.example/.well-known/lnurlp/mint',
               callback: 'https://mint.example.com/w/cb',
               minWithdrawable: 1000,
               maxWithdrawable: 1000,
-              mintPubkey: MINT_KEY
+              lnurlcash: {mintPubkey: MINT_KEY}
             })
           } as Response
         }
@@ -221,10 +274,11 @@ describe('scanForAddressNotes', () => {
         return {
           json: async () => ({
             tag: 'withdrawRequest',
+            payLink: 'https://mint.example/.well-known/lnurlp/mint',
             callback: 'https://mint.example.com/w/cb',
             minWithdrawable: 1000,
             maxWithdrawable: 1000,
-            mintPubkey: MINT_KEY
+            lnurlcash: {mintPubkey: MINT_KEY}
           })
         } as Response
       }
@@ -252,10 +306,11 @@ describe('scanForAddressNotes', () => {
         return {
           json: async () => ({
             tag: 'withdrawRequest',
+            payLink: 'https://mint.example/.well-known/lnurlp/mint',
             callback: 'https://mint.example.com/w/cb',
             minWithdrawable: 1000,
             maxWithdrawable: 1000,
-            mintPubkey: MINT_KEY
+            lnurlcash: {mintPubkey: MINT_KEY}
           })
         } as Response
       }
@@ -297,6 +352,44 @@ describe('scanForAddressNotes', () => {
     expect(calls).toBe(2)
   })
 
+  it('counts a note worth 0 as used, not found (luds fd80cdd)', async () => {
+    // index 0 burned or mid-melt: a note worth 0; index 4 is live, past
+    // three unknowns, so only a used index 0 keeps the walk going to it
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const p = new URL(input.toString()).searchParams.get('p')!
+      const value =
+        p === encodeCp1(pubkeyAt(0))
+          ? 0
+          : p === encodeCp1(pubkeyAt(2))
+            ? 1000
+            : null
+      if (value === null) {
+        return {
+          json: async () => ({status: 'ERROR', reason: 'unknown note'})
+        } as Response
+      }
+      return {
+        json: async () => ({
+          tag: 'withdrawRequest',
+          payLink: 'https://mint.example/.well-known/lnurlp/mint',
+          callback: 'https://mint.example.com/w/cb',
+          minWithdrawable: value,
+          maxWithdrawable: value,
+          lnurlcash: {mintPubkey: MINT_KEY}
+        })
+      } as Response
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const spent: number[] = []
+    const results = await scanForAddressNotes(
+      'https://mint.example.com/withdraw',
+      pubkeyAt,
+      {gapLimit: 2, onSpent: index => spent.push(index)}
+    )
+    expect(results.map(r => r.index)).toEqual([2])
+    expect(spent).toEqual([0])
+  })
+
   it('skips an already-spent index and keeps scanning past it', async () => {
     // index 0 was already spent, index 2 is a still-unspent note behind it
     const fetchMock = vi.fn(async (input: string | URL) => {
@@ -311,10 +404,11 @@ describe('scanForAddressNotes', () => {
         return {
           json: async () => ({
             tag: 'withdrawRequest',
+            payLink: 'https://mint.example/.well-known/lnurlp/mint',
             callback: 'https://mint.example.com/w/cb',
             minWithdrawable: 1000,
             maxWithdrawable: 1000,
-            mintPubkey: MINT_KEY
+            lnurlcash: {mintPubkey: MINT_KEY}
           })
         } as Response
       }
@@ -365,10 +459,11 @@ describe('scanForAddressNotes', () => {
           return {
             json: async () => ({
               tag: 'withdrawRequest',
+              payLink: 'https://mint.example/.well-known/lnurlp/mint',
               callback: 'https://mint.example.com/w/cb',
               minWithdrawable: 1000,
               maxWithdrawable: 1000,
-              mintPubkey: MINT_KEY
+              lnurlcash: {mintPubkey: MINT_KEY}
             })
           } as Response
         }

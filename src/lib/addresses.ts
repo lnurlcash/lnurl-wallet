@@ -11,14 +11,18 @@
 // share's own key (signature.ts's signAddressProof), sent form-encoded to
 // POST/PUT/DELETE /.well-known/lnurlp/<username>.
 import {bytesToHex} from '@noble/hashes/utils.js'
-import {lnurlFetch} from './net'
+import {fetchJson, lnurlFetch} from './net'
 import {
   ServiceError,
   NoteUnknownError,
   NoteSpentError,
   classifyNoteError
 } from './errors'
-import {fetchNoteInfoByPubkey, type HashWithdrawRequestInfo} from './request'
+import {
+  fetchNoteInfoByPubkey,
+  isEmptyNote,
+  type HashWithdrawRequestInfo
+} from './request'
 import {encodeCp1, encodeCx1, type Cx1} from './recoverableNotes'
 import {signAddressProof} from './signature'
 
@@ -29,6 +33,23 @@ const addressUrl = (server: string, username: string): URL =>
     `/.well-known/lnurlp/${encodeURIComponent(username.trim().toLowerCase())}`,
     server
   )
+
+// LUD-16's username characters, which LUD-26 SERVICEs refuse any other of
+// (luds 67fbf61); `mint` and `_` are the mint's own payRequest.
+export const USERNAME_PATTERN = /^[a-z0-9\-_.]+$/
+
+export const isValidUsername = (username: string): boolean => {
+  const name = username.trim().toLowerCase()
+  return USERNAME_PATTERN.test(name) && name !== 'mint' && name !== '_'
+}
+
+const requireUsername = (username: string): void => {
+  if (!isValidUsername(username)) {
+    throw new Error(
+      'A username is lowercase letters, digits, "-", "_" and "." only, and not "mint" or "_".'
+    )
+  }
+}
 
 const confirmed = (body: any, what: string): void => {
   if (body?.status !== 'OK') {
@@ -44,7 +65,10 @@ const confirmed = (body: any, what: string): void => {
 // never accepts a share twice ("cx1 already used"): use a fresh share for
 // every registration. `npub`, if given, doubles the username as a NIP-05
 // name - sent exactly as typed; SERVICE decodes it itself. If the SERVICE
-// charges an address fee it answers with a `pr` to pay, returned here.
+// charges an address fee it answers with a `pr` to pay, returned here: no
+// fee is advertised in advance, so that pr is the quote - show its amount
+// before paying it. A repeated POST is a retry, answered with the same pr
+// while held and OK once registered.
 export const registerUsername = async (
   server: string,
   username: string,
@@ -52,6 +76,7 @@ export const registerUsername = async (
   shareKey: Uint8Array,
   npub?: string
 ): Promise<{pr?: string}> => {
+  requireUsername(username)
   const cx1 = encodeCx1(share)
   const form: Record<string, string> = {
     cx1,
@@ -110,6 +135,36 @@ export const unregisterUsername = async (
     )
   })
   confirmed(body, 'unregistration')
+}
+
+// LUD-26's check, `GET /.well-known/lnurlp/mint?cx1=<cx1>` (luds
+// 67fbf61): finds a share's username from its cx1 alone, as recovery
+// needs. 'registered' while the cx1 is registered or held (for `username`),
+// 'used' once its x(P) was accepted before (cx1 already used), 'unknown'
+// when never. A SERVICE without the check answers its mint payRequest or
+// HTTP 404, read as 'unknown' too; anything else throws, to be retried.
+export type Cx1Check =
+  {state: 'registered'; username: string} | {state: 'used'} | {state: 'unknown'}
+
+export const checkCx1 = async (
+  server: string,
+  share: Cx1
+): Promise<Cx1Check> => {
+  const url = new URL('/.well-known/lnurlp/mint', server)
+  url.searchParams.set('cx1', encodeCx1(share))
+  const {status, body} = await fetchJson(url)
+  if (status === 404) return {state: 'unknown'}
+  if (body?.status === 'ERROR') {
+    const reason = typeof body.reason === 'string' ? body.reason.trim() : ''
+    if (reason === 'cx1 already used') return {state: 'used'}
+    if (reason === 'unknown cx1') return {state: 'unknown'}
+    throw new ServiceError(reason)
+  }
+  if (body?.status === 'OK' && typeof body.username === 'string') {
+    return {state: 'registered', username: body.username}
+  }
+  if (body?.tag === 'payRequest') return {state: 'unknown'}
+  throw new Error('SERVICE answered the cx1 check unexpectedly.')
 }
 
 export type AddressScanResult = {
@@ -182,9 +237,10 @@ const isRateLimited = (err: unknown): boolean =>
 // superseded scheme's for sweeping - and checks each via an informational
 // GET by its cp1 (fetchNoteInfoByPubkey), never a ck1 secret, so a scan
 // alone can never itself let anyone else redeem what it finds. LUD-26: an
-// index is used if the SERVICE answers it with a note or "already in use"
-// (a burned note); the scan stops after `gapLimit` consecutive unused
-// ones. `withdrawUrl` is the mint's own informational withdraw
+// index is used if the SERVICE answers it with a note, worth 0 included (a
+// burned or pending note, luds fd80cdd; older mints said "already in use"),
+// and unused on "unknown note"; the scan stops after `gapLimit`
+// consecutive unused ones. `withdrawUrl` is the mint's own informational withdraw
 // endpoint (the same one an existing note's own url already points a
 // browser at for this mint - see urls.ts/mintAddressUrl for how a caller
 // resolves one for a given trusted mint).
@@ -214,6 +270,12 @@ export const scanForAddressNotes = async (
       const cp1 = encodeCp1(noteKeyAt(index))
       try {
         const info = await fetchNoteInfoByPubkey(withdrawUrl, cp1)
+        // worth 0: burned, or a melt in flight on it (luds fd80cdd) - used,
+        // and nothing to recover
+        if (isEmptyNote(info)) {
+          opts.onSpent?.(index)
+          return 'spent'
+        }
         const result: AddressScanResult = {index, cp1, info}
         found.push(result)
         opts.onFound?.(result)

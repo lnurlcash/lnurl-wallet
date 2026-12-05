@@ -13,7 +13,7 @@ const PAY_REQUEST_BODY = {
   maxSendable: 200000000,
   metadata:
     '[["text/plain", "Mint an lnurlcash bearer note on mint.lnurlcash.com"], ["text/identifier", "dni2@mint.lnurlcash.com"], ["text/cpub", "cx15qwmqamrkyd0tkr8aawvkgdhpl0cw44sc5uealh9lpddqvtj22fy50dxfr082vy9h3wwq0f22gefdaprkuq9ap9qekfcn454dwg5nwc5rf47n:6"], ["text/plain", "Mint fees: 3000,2000"]]',
-  withdrawLink: 'https://mint.lnurlcash.com/w',
+  lnurlcash: {withdrawLink: 'https://mint.lnurlcash.com/w'},
   commentAllowed: 64,
   allowsNostr: true,
   nostrPubkey:

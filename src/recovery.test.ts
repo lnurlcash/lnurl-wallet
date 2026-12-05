@@ -88,7 +88,10 @@ const fakeMint = (
         minSendable: 1000,
         maxSendable: 100_000_000,
         metadata: '[]',
-        withdrawLink: `https://${SERVER}/w`
+        lnurlcash: {
+          withdrawLink: `https://${SERVER}/w`,
+          mintPubkey: MINT_PUBKEY
+        }
       })
     }
     if (url.pathname === '/w') {
@@ -96,11 +99,14 @@ const fakeMint = (
       if (p && liveCp1.has(p)) {
         return jsonResponse({
           tag: 'withdrawRequest',
+          payLink: 'https://mint.example/.well-known/lnurlp/mint',
           callback: WITHDRAW_CALLBACK,
-          mintPubkey: MINT_PUBKEY,
+          lnurlcash: {
+            mintPubkey: MINT_PUBKEY,
+            ...(sig ? {c: sig} : {})
+          },
           minWithdrawable: 21000,
-          maxWithdrawable: 21000,
-          ...(sig ? {c: sig} : {})
+          maxWithdrawable: 21000
         })
       }
       if (p && spentCp1 && p === spentCp1) {
@@ -133,7 +139,7 @@ describe('scanMintForNotes', () => {
   it('attaches an already-disclosed offline-verification sig immediately, no separate rotate needed', async () => {
     const sig65 = new Uint8Array(65).fill(0xab)
     sig65[64] = 1
-    const sig = encodeCs1WithAmount(5000, sig65)
+    const sig = encodeCs1WithAmount(5000, sig65, 1_800_000_000)
     vi.stubGlobal('fetch', fakeMint([0], null, sig) as unknown as typeof fetch)
     const result = await recovery.scanMintForNotes(`mint@${SERVER}`)
     expect(result.recovered).toHaveLength(1)

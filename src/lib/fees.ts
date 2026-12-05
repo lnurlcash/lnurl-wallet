@@ -1,17 +1,24 @@
-// ---- LUD-25 mint fees ----
+// ---- LUD-25 fees (luds 67fbf61, b071263) ----
+//
+// SERVICE charges fees only when value enters it: a mint (or a LUD-26
+// auto-mint) credits `amount - base_msat - floor(amount * ppm / 1e6)` msat,
+// and every mint invoice quotes the `credit` it will hold. Swaps are free; a
+// melt pays the note's value, SERVICE paying its routing from the fees it
+// collected. `fees` is advertised as `lnurlcash.fees = {base_msat, ppm}` on
+// the mint payRequest and on every note's withdrawRequest, the same in both.
 
 export type MintFee = {
   baseFeeMsat: number
   feePpm: number
-  // LUD-26's third `Mint fees` value: what registering one Lightning
-  // Address costs. Absent when not advertised, or unparseable - either way
-  // a wallet refuses to pay a registration invoice it was not told about.
-  addressFeeMsat?: number
 }
 
 // The current LUD-25 draft profile requires enough room for exactly what
 // a wallet-generated secret + hashK1 produce: a hex-encoded 32-byte hash.
 export const MIN_COMMENT_LENGTH_FOR_SECRET = 64
+
+// No note is ever worth less: a mint crediting less, or a swap's last `p`
+// left with less, is refused `insufficient value`.
+export const MIN_NOTE_MSAT = 1000
 
 export type PayRequestCommentInfo = {commentAllowed?: number}
 
@@ -32,119 +39,84 @@ export const requireMintComment = (info: PayRequestCommentInfo): void => {
   }
 }
 
-// LUD-25 mint fees (optional): SERVICE signals what it withholds on minting
-// with a "Mint fees: <base_fee_msat>,<fee_ppm>" token anywhere in its
-// payRequest's text/plain metadata entry, so a client can warn the payer up
-// front that the note it ends up holding may be worth less than the invoice
-// it paid. The values are plain base-10 integers separated by commas,
-// ending at whitespace or the end of the entry; a third is LUD-26's address
-// fee. A SERVICE without the token is fee-free; one whose first two values
-// do not parse is a fee this client does not know (null too - rely on
-// maxWithdrawable alone).
-const MINT_FEES_TOKEN = 'Mint fees:'
-
 // above 2^53 a number loses integer precision: a fee read wrong is worse
 // than no fee
-const feeValue = (text: string | undefined): number | null =>
-  text !== undefined && /^\d+$/.test(text) && Number.isSafeInteger(Number(text))
-    ? Number(text)
+const feeValue = (value: unknown): number | null =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+    ? value
     : null
 
-const parseMintFeeToken = (text: string): MintFee | null => {
-  const at = text.indexOf(MINT_FEES_TOKEN)
-  if (at < 0) return null
-  const values = text
-    .slice(at + MINT_FEES_TOKEN.length)
-    .trimStart()
-    .split(/\s/)[0]!
-    .split(',')
-  const baseFeeMsat = feeValue(values[0])
-  const feePpm = feeValue(values[1])
+// Reads `lnurlcash.fees`. null when absent or malformed - a fee this
+// client does not know, so rely on the quoted credit alone. A >= 100% ppm
+// can never net anything, so there is no gross-up to offer: unknown too.
+export const readFees = (fees: unknown): MintFee | null => {
+  if (!fees || typeof fees !== 'object') return null
+  const raw = fees as Record<string, unknown>
+  const baseFeeMsat = feeValue(raw.base_msat)
+  const feePpm = feeValue(raw.ppm)
   if (baseFeeMsat === null || feePpm === null) return null
-  // a >= 100% fee can never net anything at all (applyMintFee floors at 0
-  // while the target stays positive), so there is no gross-up to offer
-  // and nothing a caller could do with one. Treat it as no valid fee
-  // entry at all.
   if (feePpm >= 1_000_000) return null
-  const addressFeeMsat = feeValue(values[2])
-  return addressFeeMsat === null
-    ? {baseFeeMsat, feePpm}
-    : {baseFeeMsat, feePpm, addressFeeMsat}
+  return {baseFeeMsat, feePpm}
 }
 
-export const parseMintFee = (metadata: string): MintFee | null => {
-  let entries: unknown
-  try {
-    entries = JSON.parse(metadata)
-  } catch {
-    return null
-  }
-  if (!Array.isArray(entries)) return null
-  for (const entry of entries) {
-    if (!Array.isArray(entry) || entry[0] !== 'text/plain') continue
-    if (typeof entry[1] !== 'string') continue
-    const fee = parseMintFeeToken(entry[1])
-    if (!fee) continue
-    // every value zero has the exact same effect as omitting the entry
-    // entirely - treat it identically, so callers don't need to
-    // special-case a fee that's technically present but withholds nothing
-    if (!fee.baseFeeMsat && !fee.feePpm && !fee.addressFeeMsat) return null
-    return fee
-  }
-  return null
+// a fee that withholds nothing, the same as a fee-free mint
+export const isFeeFree = (fee: MintFee | null | undefined): boolean =>
+  !fee || (fee.baseFeeMsat === 0 && fee.feePpm === 0)
+
+// floor(msat * ppm / 1e6), exact at any msat amount: gross * ppm exceeds
+// Number.MAX_SAFE_INTEGER around 100 BTC at a realistic ppm, and a rounded
+// product floors to the wrong msat - so the multiply is split across the
+// divide, keeping both halves exact
+export const proportionalFee = (msat: number, ppm: number): number => {
+  const whole = Math.floor(msat / 1e6)
+  const rest = msat % 1e6
+  return whole * ppm + Math.floor((rest * ppm) / 1e6)
 }
 
-// the note value SERVICE is expected to credit after withholding its
-// advertised fee - per the spec text, "amount - base_fee_msat - amount *
-// fee_percent_ppm / 1_000_000". Floored since msat is necessarily an
-// integer and SERVICE presumably can't credit a fractional one; this is
-// only ever an estimate to display before paying - the authoritative value
-// is always whatever the informational GET reports after claiming
-export const applyMintFee = (grossMsat: number, fee: MintFee): number => {
-  // gross * ppm exceeds Number.MAX_SAFE_INTEGER around 100 BTC at a
-  // realistic ppm, and a rounded product floors to the wrong msat - so the
-  // multiply is split across the divide, keeping both halves exact at any
-  // amount that fits in msat
-  const whole = Math.floor(grossMsat / 1e6)
-  const rest = grossMsat % 1e6
-  const proportional =
-    whole * fee.feePpm + Math.floor((rest * fee.feePpm) / 1e6)
-  return Math.max(0, grossMsat - fee.baseFeeMsat - proportional)
-}
-
-// Live mints differ on whether the advertised fee is withheld exactly in
-// msat or rounded up to a whole sat. A receipt amount inside this band is
-// compatible with either reading; anything outside it contradicts the quote.
-export const withinMintFeeBand = (
+// What `fees` say a mint of grossMsat credits, in whole msat:
+// gross - base - floor(gross * ppm / 1e6), at least 0. A fee-free mint (fee
+// null) credits the gross. Under MIN_NOTE_MSAT SERVICE refuses the invoice
+// request (`insufficient value`); see mintCreditOrNull. SERVICE MAY quote a
+// higher credit, never a lower one - the invoice's `lnurlcash.credit` is
+// what the note will hold.
+export const applyMintFee = (
   grossMsat: number,
-  netMsat: number,
-  fee: MintFee
-): boolean => {
-  const exactNet = applyMintFee(grossMsat, fee)
-  const exactFee = grossMsat - exactNet
-  const roundedNet = Math.max(0, grossMsat - Math.ceil(exactFee / 1000) * 1000)
-  return netMsat >= roundedNet && netMsat <= exactNet
+  fee: MintFee | null
+): number => {
+  if (!fee) return grossMsat
+  return Math.max(
+    0,
+    grossMsat - fee.baseFeeMsat - proportionalFee(grossMsat, fee.feePpm)
+  )
+}
+
+// applyMintFee, or null where SERVICE refuses the mint as `insufficient
+// value` (a credit under MIN_NOTE_MSAT)
+export const mintCreditOrNull = (
+  grossMsat: number,
+  fee: MintFee | null
+): number | null => {
+  const credit = applyMintFee(grossMsat, fee)
+  return credit < MIN_NOTE_MSAT ? null : credit
 }
 
 // the inverse: the smallest invoice whose note still nets netMsat once
-// SERVICE's fee comes out. It has to be the smallest - anything above it
-// is the payer overpaying a fee for nothing - and flooring in applyMintFee
-// puts it a little either side of the linear inverse, so it's searched for
-// rather than computed (applyMintFee is non-decreasing in gross with
-// per-msat steps of 0 or 1, so that gross always exists and is unique)
-export const grossUpForMintFee = (netMsat: number, fee: MintFee): number => {
+// SERVICE's fee comes out - exactly netMsat for a fee-free mint. It has to
+// be the smallest - anything above it is the payer overpaying a fee for
+// nothing - and the flooring in the ppm part puts it a little either side
+// of the linear inverse, so it's searched for rather than computed
+// (applyMintFee is non-decreasing in gross, so that gross always exists and
+// is unique)
+export const grossUpForMintFee = (
+  netMsat: number,
+  fee: MintFee | null
+): number => {
   if (netMsat <= 0) return 0
-  // applyMintFee is non-decreasing in gross, so the answer is the leftmost
-  // gross that clears netMsat and binary search finds it exactly. A walk
-  // can't: near a 100% fee the distance from any linear estimate runs to
-  // millions of msat, and a walk bounded by a guard stops wherever the
-  // guard runs out and silently overpays the difference
   let lo = netMsat
-  let hi = netMsat + fee.baseFeeMsat
+  let hi = netMsat + (fee?.baseFeeMsat ?? 0) + 1000
   // doubled rather than derived from the linear inverse, which divides by
-  // zero at a 100% fee. The bound only has to clear netMsat; the search
-  // does the rest. Exhausting it means no gross ever nets netMsat (a >=
-  // 100% fee, which parseMintFee already refuses to return)
+  // zero at a 100% fee. Exhausting the guard means no gross ever nets
+  // netMsat (a >= 100% fee, which readFees already refuses to return)
   let guard = 0
   while (applyMintFee(hi, fee) < netMsat && guard++ < 64) hi *= 2
   while (lo < hi) {
@@ -153,4 +125,50 @@ export const grossUpForMintFee = (netMsat: number, fee: MintFee): number => {
     else hi = mid
   }
   return lo
+}
+
+// A swap's resulting values (luds 67fbf61): each `p` but the last is worth
+// its `amount`, in order, and the last the rest of the burned notes' value.
+// null where SERVICE refuses it: amounts that are not positive whole msat,
+// not one fewer than the outputs, or a last output under MIN_NOTE_MSAT
+// (`insufficient value`).
+export const swapOutputValues = (
+  valuesInMsat: number[],
+  amountsMsat: number[]
+): number[] | null => {
+  if (
+    amountsMsat.some(a => !Number.isSafeInteger(a) || a <= 0) ||
+    valuesInMsat.some(v => !Number.isSafeInteger(v) || v < 0)
+  ) {
+    return null
+  }
+  const total = valuesInMsat.reduce((sum, v) => sum + v, 0)
+  const last = total - amountsMsat.reduce((sum, a) => sum + a, 0)
+  if (last < MIN_NOTE_MSAT) return null
+  return [...amountsMsat, last]
+}
+
+// A melt's bounds (luds b071263): the note's withdrawRequest offers
+// maxWithdrawable = its value and minWithdrawable = that value rounded down
+// to whole satoshis, so a wallet that invoices only in whole sats can still
+// melt a note with a msat remainder; SERVICE keeps what the pr leaves.
+export type MeltBounds = {minMsat: number; maxMsat: number}
+
+export const meltBoundsOf = (valueMsat: number): MeltBounds => ({
+  minMsat: Math.floor(valueMsat / 1000) * 1000,
+  maxMsat: valueMsat
+})
+
+// What a melt of a note worth valueMsat pays a pr for prAmountMsat (null:
+// an amountless pr, paid the note's value), or null when SERVICE rejects
+// that pr. The rest of the value, under 1000 msat, SERVICE keeps.
+export const meltPaidMsat = (
+  valueMsat: number,
+  prAmountMsat: number | null
+): number | null => {
+  if (prAmountMsat === null) return valueMsat
+  const {minMsat, maxMsat} = meltBoundsOf(valueMsat)
+  return prAmountMsat >= minMsat && prAmountMsat <= maxMsat
+    ? prAmountMsat
+    : null
 }

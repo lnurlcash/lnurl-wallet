@@ -1,6 +1,6 @@
 {
   "include": ["src/**/*"],
-  "exclude": ["node_modules/**/*"],
+  "exclude": ["node_modules/**/*", "src/lib/**/*.test.ts"],
   "compilerOptions": {
     "target": "ESNext",
     "module": "ESNext",

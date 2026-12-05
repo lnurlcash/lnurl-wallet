@@ -26,6 +26,7 @@ import {hmac} from '@noble/hashes/hmac.js'
 import {sha256} from '@noble/hashes/sha2.js'
 import {utf8ToBytes} from '@noble/hashes/utils.js'
 import type {Cx1, LegacyCx1} from './recoverableNotes'
+import {spendDomainOf} from './spend'
 
 // LUD-25's own purpose (unrelated to LUD-05's m/138') - lnurl-wallet keeps
 // its whole seed-recoverable note tree under here.
@@ -88,13 +89,7 @@ export const CHAIN_SHARE = 2
 // over: the lowercase hostname, never a scheme or port - so `localhost:3338`
 // and `localhost` are the same mint and the same tree. Accepts a bare host,
 // a host:port, or any URL.
-export const serviceDomainOf = (value: string): string => {
-  const trimmed = value.trim()
-  const url = new URL(
-    /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`
-  )
-  return url.hostname.toLowerCase()
-}
+export const serviceDomainOf = (value: string): string => spendDomainOf(value)
 
 // S for one mint, from the wallet's m/139' root. Bearer material for every
 // note the wallet holds there: hand out a share's cx1, never this node.

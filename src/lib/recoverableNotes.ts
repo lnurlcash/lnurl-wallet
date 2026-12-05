@@ -38,7 +38,7 @@ import {encodeBolt11AmountSuffix, decodeBolt11AmountSuffix} from './bolt11'
 // LUD-01 encoding does (that one has no fixed payload length to pin
 // instead). This is also why @scure/base's own higher-level
 // encodeFromBytes/decodeToBytes helpers aren't used - they hardcode
-// BIP-173's ~90-char default limit, which ck1/cs1 (65 bytes) exceed.
+// BIP-173's ~90-char default limit, which ck1 (65 bytes) and cs1 (69) exceed.
 const encodeFixed = (
   hrp: string,
   bytes: Uint8Array,
@@ -243,23 +243,49 @@ export const isCw1 = (value: string): boolean => decodeCw1(value) !== null
 // this can't reuse encodeFixed/decodeFixed's own fixed-`hrp` signature
 // directly the way its siblings above do; it computes the HRP text itself
 // first, then delegates to the same two helpers for the bech32m mechanics.
+//
+// The payload is r || s || recovery-id || u32 big-endian t, 69 bytes: t is
+// the Unix time SERVICE signed it at, inside the signed message too, so a
+// certificate says when the note was outstanding (luds fd80cdd). A 65-byte
+// payload, from before t, decodes as nothing.
 export const encodeCs1WithAmount = (
   amountMsat: number,
-  signature: Uint8Array
-): string =>
-  encodeFixed(`cs${encodeBolt11AmountSuffix(amountMsat)}`, signature, 65)
+  signature: Uint8Array,
+  t: number
+): string => {
+  if (signature.length !== 65) {
+    throw new Error('A cs1 signature is r || s || recovery-id, 65 bytes.')
+  }
+  if (!Number.isInteger(t) || t < 0 || t > 0xffffffff) {
+    throw new Error('A cs1 time is a u32 of Unix seconds.')
+  }
+  const payload = new Uint8Array(69)
+  payload.set(signature)
+  new DataView(payload.buffer).setUint32(65, t)
+  return encodeFixed(`cs${encodeBolt11AmountSuffix(amountMsat)}`, payload, 69)
+}
 
-export const decodeCs1WithAmount = (
-  value: string
-): {amountMsat: number; signature: Uint8Array} | null => {
+export type DecodedCs1 = {
+  amountMsat: number
+  signature: Uint8Array
+  t: number
+}
+
+export const decodeCs1WithAmount = (value: string): DecodedCs1 | null => {
   const trimmed = value.trim().toLowerCase()
   const sep = trimmed.lastIndexOf('1')
   if (sep < 2 || !trimmed.slice(0, sep).startsWith('cs')) return null
   const amountMsat = decodeBolt11AmountSuffix(trimmed.slice(2, sep))
   if (amountMsat === null) return null
-  const signature = decodeFixed(trimmed.slice(0, sep), trimmed, 65)
+  const payload = decodeFixed(trimmed.slice(0, sep), trimmed, 69)
   // r || s || recovery-id, the recovery id 0 to 3 (LUD-25's Encoding)
-  return signature && signature[64]! <= 3 ? {amountMsat, signature} : null
+  if (!payload || payload[64]! > 3) return null
+  const t = new DataView(
+    payload.buffer,
+    payload.byteOffset,
+    payload.byteLength
+  ).getUint32(65)
+  return {amountMsat, signature: payload.slice(0, 65), t}
 }
 
 export const isCs1WithAmount = (value: string): boolean =>

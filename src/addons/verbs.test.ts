@@ -28,7 +28,7 @@ Object.defineProperty(globalThis, 'localStorage', {
   }
 })
 
-const CS1 = encodeCs1WithAmount(1000, new Uint8Array(65))
+const CS1 = encodeCs1WithAmount(1000, new Uint8Array(65), 1)
 import type {Bearer} from '../storage'
 
 const RAFFLE = {id: 'raffle', name: 'Raffle Tickets'}
@@ -109,21 +109,21 @@ describe("VERBS['note.split']", () => {
         return {
           json: async () => ({
             status: 'OK',
-            c: CS1,
-            c2: CS1
+            c: [CS1, CS1]
           })
         } as Response
       }
       if (url.pathname === '/w') {
-        // echoes back whatever amount the settle GET asked about, as a
-        // fee-free remainder - this test only cares about the verb's own
-        // output shape, not fee accounting
-        const amount = Number(url.searchParams.get('amount') ?? '0')
+        // any live value: the settle GET looks the note up by its p, with
+        // no amount, and this test only cares about the verb's own output
+        // shape, not fee accounting (a note worth 0 is gone, luds fd80cdd)
+        const amount = 5_000_000
         return {
           json: async () => ({
             tag: 'withdrawRequest',
+            payLink: 'https://mint.example/.well-known/lnurlp/mint',
             callback: CALLBACK,
-            mintPubkey: MINT_KEY,
+            lnurlcash: {mintPubkey: MINT_KEY},
             minWithdrawable: amount,
             maxWithdrawable: amount
           })
@@ -248,6 +248,7 @@ describe("VERBS['note.lockToPubkey']", () => {
   const BASE = 'https://mock-mint.test'
   const CALLBACK = `${BASE}/w/cb`
   const AMOUNT = 20_000_000
+  const T = 1_800_000_000
   // any valid x-only key stands in for a MuSig2 group key / taproot Q
   const TARGET_HEX =
     'aad3a0e36c083eb0d2d92ec0860977dc46d10c952f31830e6443b1faa1997634'
@@ -262,7 +263,9 @@ describe("VERBS['note.lockToPubkey']", () => {
   // the certificate a mint issues for a pubkey-committed output: the same
   // Lightning-signmessage digest a hash output gets, over (amount, Q)
   const certify = (outputHex: string, amountMsat: number): string => {
-    const message = utf8ToBytes(`LNURLcash:${amountMsat}:${outputHex}`)
+    const message = utf8ToBytes(
+      `LNURLcash:mock-mint.test:${amountMsat}:${outputHex}:${T}`
+    )
     const digest = sha256(
       sha256(
         new Uint8Array([
@@ -277,7 +280,8 @@ describe("VERBS['note.lockToPubkey']", () => {
     })
     return encodeCs1WithAmount(
       amountMsat,
-      new Uint8Array([...sig.subarray(1), sig[0]!])
+      new Uint8Array([...sig.subarray(1), sig[0]!]),
+      T
     )
   }
 
@@ -323,18 +327,21 @@ describe("VERBS['note.lockToPubkey']", () => {
     const seen: URLSearchParams[] = []
     vi.stubGlobal(
       'fetch',
-      vi.fn(async (input: string | URL) => {
-        const params = new URL(input.toString()).searchParams
+      vi.fn(async (_input: string | URL, init?: RequestInit) => {
+        // a swap's parameters are its form body (luds 67fbf61)
+        const params = new URLSearchParams(
+          typeof init?.body === 'string' ? init.body : ''
+        )
         seen.push(params)
         return {
-          json: async () => ({status: 'OK', c: certify(TARGET_HEX, AMOUNT)})
+          json: async () => ({status: 'OK', c: [certify(TARGET_HEX, AMOUNT)]})
         } as Response
       })
     )
     return seen
   }
 
-  it('locks to p1=cp1<key>, and hands back the mint every spend of it is bound to', async () => {
+  it('locks to p=cp1<key>, and hands back the mint every spend of it is bound to', async () => {
     const seen = stubMint()
     const {ctx, markedSpent} = makeCtx(makeBearer())
     const result = (await VERBS['note.lockToPubkey']!(
@@ -343,7 +350,7 @@ describe("VERBS['note.lockToPubkey']", () => {
     )) as {mint: string; pubkeyVerified: boolean; groupPubkeyHex: string}
 
     expect(seen).toHaveLength(1)
-    expect(seen[0]!.get('p1')).toBe(encodeCp1(hexToBytes(TARGET_HEX)))
+    expect(seen[0]!.getAll('p')[0]).toBe(encodeCp1(hexToBytes(TARGET_HEX)))
     expect(seen[0]!.get('h')).toBeNull()
     expect(result.mint).toBe(new URL(BASE).hostname)
     expect(result.groupPubkeyHex).toBe(TARGET_HEX)
@@ -375,7 +382,9 @@ describe("VERBS['note.lockToPubkey']", () => {
           sha256(
             new Uint8Array([
               ...utf8ToBytes('Lightning Signed Message:'),
-              ...utf8ToBytes(`LNURLcash:${AMOUNT}:${TARGET_HEX}`)
+              ...utf8ToBytes(
+                `LNURLcash:mock-mint.test:${AMOUNT}:${TARGET_HEX}:${T}`
+              )
             ])
           )
         )
@@ -386,10 +395,13 @@ describe("VERBS['note.lockToPubkey']", () => {
         return {
           json: async () => ({
             status: 'OK',
-            c: encodeCs1WithAmount(
-              AMOUNT,
-              new Uint8Array([...sig.subarray(1), sig[0]!])
-            )
+            c: [
+              encodeCs1WithAmount(
+                AMOUNT,
+                new Uint8Array([...sig.subarray(1), sig[0]!]),
+                T
+              )
+            ]
           })
         } as Response
       })

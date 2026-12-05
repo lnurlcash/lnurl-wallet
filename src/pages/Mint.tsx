@@ -643,7 +643,9 @@ const Mint: Component = () => {
         result = minted.result
         setMintSecret(minted.secret)
         setDeviceMintAttempt(null)
-        setInvoicedMsat(amount.netMsat)
+        // the credit the mint quoted with its invoice is what the note
+        // will hold (luds 67fbf61); older mints quote none
+        setInvoicedMsat(result.creditMsat ?? amount.netMsat)
       }
 
       setInvoice(result.pr)
@@ -1863,6 +1865,11 @@ const Mint: Component = () => {
                       </div>
                       <Show when={invoice()}>
                         <h4>1. Pay this invoice with any Lightning wallet</h4>
+                        <p class="bearer-hint">
+                          Invoice: {msatToSats(invoicedGrossMsat())} sats. The
+                          mint credits your note with{' '}
+                          {msatToSats(invoicedMsat())} sats once it is paid.
+                        </p>
                         <Qr
                           value={invoice()!.toUpperCase()}
                           href={`lightning:${invoice()!.toUpperCase()}`}

@@ -1,6 +1,7 @@
 import {hexToBytes} from '@noble/hashes/utils.js'
+import {decodeBolt11PaymentHash, verifyMeltPreimage} from './bolt11'
 import {parseReadableUrl} from './parseUrl'
-import {requireNoteK1, serverOf, withNewK1} from './urls'
+import {isAllowedServiceUrl, requireNoteK1, serverOf, withNewK1} from './urls'
 import {
   MINT_PUBKEY_PATTERN,
   hashK1,
@@ -12,6 +13,7 @@ import {
 import {
   AmbiguousMintError,
   AmbiguousMutationError,
+  NoteEmptyError,
   NoteSpentError,
   NoteUnknownError,
   PendingNoteError,
@@ -24,6 +26,7 @@ import {
   generateChangePubkeySecret
 } from './secrets'
 import {lnurlFetch} from './net'
+import {isFeeFree, readFees, type MintFee} from './fees'
 import {
   isCk1,
   isCw1,
@@ -46,24 +49,42 @@ export type WithdrawRequestInfo = {
   minWithdrawable: number
   maxWithdrawable: number
   defaultDescription?: string
+  // lnurlcash.mintPubkey: a withdrawRequest that carries the `lnurlcash`
+  // object is a LUD-25 note (luds 67fbf61); one without it is a plain LUD-03
+  // voucher, which this kit refuses to treat as a note.
   mintPubkey: string
-  // LUD-25 Offline verification: SERVICE MAY include this on the
-  // plain informational GET itself now (not just a k1=ck1 lookup, and not
-  // only after an explicit rotate) - a note that already has one needs no
-  // rotate/refresh just to become offline-verifiable. Validated the same
-  // way requireMutationSignature validates a mutation's own certificate
-  // (hex or cs1, preserved exactly as disclosed) - never trusted
-  // un-normalized off the wire, and simply absent (not a malformed
-  // placeholder) if SERVICE didn't send a recognizable one.
+  // LUD-19's link to the mint payRequest, which LUD-25 requires on every
+  // note.
+  payLink: string
+  // lnurlcash.fees: what a mint at this SERVICE costs right now, and the
+  // ppm a melt's routing may spend (luds 67fbf61). Absent when fee-free, or
+  // if SERVICE sent none this kit can read.
+  mintFee?: MintFee
+  // lnurlcash.c, the note's cs1 certificate: on every outstanding note,
+  // none on a pending or burned one. Preserved exactly as disclosed, and
+  // simply absent (not a malformed placeholder) if SERVICE didn't send a
+  // recognizable one.
   c?: string
 }
 
 export type HashWithdrawRequestInfo = Omit<WithdrawRequestInfo, 'k1'>
 
+// A note the informational GET answers worth 0 (luds fd80cdd): it is
+// burned, or a melt is in flight on it, and the GET does not say which.
+// Nothing to withdraw now; a LUD-26 recovery scan counts it as used. A melt
+// this holder made says which through its verify (fetchMeltState).
+export const isEmptyNote = (info: {maxWithdrawable: number}): boolean =>
+  info.maxWithdrawable === 0
+
 const parseOptionalCertificate = (value: unknown): string | undefined => {
   if (typeof value !== 'string') return undefined
   return isCs1WithAmount(value) ? value.trim() : undefined
 }
+
+// The `lnurlcash` object LUD-25 and LUD-26 put every field they add to
+// another LUD's response into (luds 67fbf61), or null.
+export const lnurlcashOf = (body: any): Record<string, unknown> | null =>
+  body?.lnurlcash && typeof body.lnurlcash === 'object' ? body.lnurlcash : null
 
 const parseNoteLookupBody = (body: any): HashWithdrawRequestInfo => {
   if (
@@ -80,14 +101,27 @@ const parseNoteLookupBody = (body: any): HashWithdrawRequestInfo => {
   ) {
     throw new Error('Not a withdrawRequest (unexpected response).')
   }
-  // body's own (untyped, unvalidated) c is deliberately excluded from the
-  // spread below and only ever reintroduced via parseOptionalCertificate -
+  const cash = lnurlcashOf(body)
+  if (!cash) {
+    throw new Error(
+      'This withdrawRequest carries no lnurlcash object, so it is a plain LNURL-withdraw voucher, not an LNURLcash note.'
+    )
+  }
+  if (typeof body.payLink !== 'string' || !isAllowedServiceUrl(body.payLink)) {
+    throw new Error(
+      'This withdrawRequest carries no payLink, so it is not an LNURLcash note (LUD-25 requires one).'
+    )
+  }
+  // the raw lnurlcash object is deliberately left out of the spread below:
+  // its certificate is only ever reintroduced via parseOptionalCertificate -
   // a malformed one must never leak through unnormalized
-  const {c: _rawCert, ...rest} = body
-  const c = parseOptionalCertificate(body.c)
+  const {lnurlcash: _raw, c: _legacyCert, ...rest} = body
+  const c = parseOptionalCertificate(cash.c)
+  const mintFee = readFees(cash.fees)
   return {
     ...rest,
-    ...parseMintKey(body),
+    ...parseMintKey(cash),
+    ...(mintFee && !isFeeFree(mintFee) ? {mintFee} : {}),
     ...(c !== undefined ? {c} : {})
   } as HashWithdrawRequestInfo
 }
@@ -240,15 +274,14 @@ export const fetchNoteInfo = async (
 // actually happen? Probes one of the input k1s with an informational GET:
 // 'live' (still outstanding - the request never landed, so the fresh
 // secrets the error carries minted nothing and can be dropped safely),
-// 'gone' (the service reports it spent/unknown - the burn landed and the
-// carried secrets are the only money left), or 'unknown' (the probe itself
-// failed - no information either way, keep everything)
+// 'gone' (the service answers it worth 0 or unknown - the burn landed and
+// the carried secrets are the only money left), or 'unknown' (the probe
+// itself failed - no information either way, keep everything)
 export const probeBurnedNote = async (
   url: string
 ): Promise<'live' | 'gone' | 'unknown'> => {
   try {
-    await fetchNoteInfo(url)
-    return 'live'
+    return isEmptyNote(await fetchNoteInfo(url)) ? 'gone' : 'live'
   } catch (err) {
     if (err instanceof NoteSpentError || err instanceof NoteUnknownError) {
       return 'gone'
@@ -324,8 +357,11 @@ export const fetchMintAddress = async (
   ) {
     throw new Error('Not a mint address response (unexpected shape).')
   }
-  const {mintPubkey, nodeCapacity, outstandingNotesMsat, ...rest} = body
-  const signingKey = parseMintKey({mintPubkey})
+  const {mintPubkey, nodeCapacity, outstandingNotesMsat, lnurlcash, ...rest} =
+    body
+  const signingKey = parseMintKey({
+    mintPubkey: lnurlcashOf(body)?.mintPubkey ?? mintPubkey
+  })
   const explicitNodePubkey =
     typeof body.nodePubkey === 'string' &&
     MINT_PUBKEY_PATTERN.test(body.nodePubkey)
@@ -352,39 +388,52 @@ export const fetchMintAddress = async (
 
 export type WithdrawSuccessResponse = {
   status: 'OK'
-  c?: string
-  c2?: string
-  // LUD-25 melt proof (optional): only present on a melt's response, and
-  // only when SERVICE advertises it - see meltNote
+  // a swap's certificates, the i-th for the i-th p (luds 67fbf61)
+  c?: string[]
+  // a melt's LUD-21 verify, and the invoice it pays
   pr?: string
   verify?: string
 }
 
-const callbackRequest = async (
-  callback: string,
-  params: [string, string][]
-): Promise<WithdrawSuccessResponse> => {
-  // Every mutation below is a bearer operation and therefore needs at least
-  // one non-empty k1. Fail locally with the same actionable message as a
-  // secret-free informational GET instead of leaking an empty query to the
-  // mint and surfacing its generic request-validation response.
-  const k1s = params.filter(([key]) => key === 'k1').map(([, value]) => value)
+// Every callback request below is a bearer operation and therefore needs at
+// least one non-empty k1. Fail locally with the same actionable message as
+// a secret-free informational GET instead of leaking an empty request to
+// the mint and surfacing its generic request-validation response.
+const requireSpends = (k1s: string[]): void => {
   if (k1s.length === 0 || k1s.some(k1 => k1.trim() === '')) {
     throw new Error(
       'This note has no secret in the browser. If it is marked "on device", reconnect the vault before refreshing or spending it.'
     )
   }
-  let cbUrl: URL
+}
+
+const callbackUrl = (callback: string): URL => {
   try {
-    cbUrl = parseReadableUrl(callback)
+    return parseReadableUrl(callback)
   } catch {
     throw new Error('The service provided an invalid callback URL.')
   }
-  // append (not set): merge repeats the k1 param
-  for (const [key, value] of params) cbUrl.searchParams.append(key, value)
+}
+
+// A melt is LUD-03's GET, its k1 and pr in the query; a swap is a
+// form-encoded POST to the callback as given, its spends in the body, so
+// they stay out of the URL (luds 67fbf61). SERVICE refuses either sent the
+// other way.
+const callbackRequest = async (
+  callback: string,
+  params: [string, string][],
+  method: 'GET' | 'POST'
+): Promise<WithdrawSuccessResponse> => {
+  requireSpends(params.filter(([key]) => key === 'k1').map(([, v]) => v))
+  const cbUrl = callbackUrl(callback)
   let body: any
   try {
-    body = await lnurlFetch(cbUrl)
+    if (method === 'GET') {
+      for (const [key, value] of params) cbUrl.searchParams.append(key, value)
+      body = await lnurlFetch(cbUrl)
+    } else {
+      body = await lnurlFetch(cbUrl, 'POST', params)
+    }
   } catch (err) {
     // a k1 already mid-melt (see meltNote) rejects any other callback
     // naming it with this exact reason string, verbatim per spec
@@ -403,10 +452,12 @@ const callbackRequest = async (
 }
 
 export type MeltResult = {
-  // LUD-25 melt proof (optional): a LUD-21-style URL SERVICE MAY return,
-  // proving this exact outgoing payment settled - see mintRequest.ts's
-  // fetchInvoiceVerification. Absent unless SERVICE advertises it
-  // (lnurl-mint: only when VERIFY_ENABLED).
+  // LUD-21 verify URL for this melt, which LUD-25 requires on a melt's OK
+  // (luds fd80cdd): unguessable, unique to the melt, the same on a retry.
+  // Follow it with fetchMeltState to learn whether the payment settled or
+  // failed - the informational GET answers 0 either way while it is in
+  // flight. Absent only from a non-conformant SERVICE; the melt still
+  // happened.
   verify?: string
   // the invoice being paid, echoed back alongside the proof - lets the
   // caller bind a later settled report to THIS melt, not some other
@@ -414,32 +465,105 @@ export type MeltResult = {
   pr?: string
 }
 
-// melt: burn a single note, the service pays `pr` of exactly its value -
-// merge first to melt several notes in one payment (the spec dropped
-// multi-k1 melt). `{"status":"OK"}` here only means the payment is now in
+// melt: burn a single note, the service pays `pr` - for any amount from the
+// note's minWithdrawable (its value rounded down to whole sats) to its
+// value, or amountless, which it pays the value (luds b071263); SERVICE
+// keeps what the pr leaves. Merge first to melt several notes in one
+// payment. `{"status":"OK"}` here only means the payment is now in
 // flight, NOT that the note is confirmed spent: SERVICE pays pr
 // asynchronously and only finalizes the burn once it settles, restoring
 // the note to outstanding if the payment fails instead. Callers should
-// treat this as "melt requested," not "melt done."
+// treat this as "melt requested," not "melt done," and follow `verify`.
+// A retry with the same note and invoice is accepted again, with the same
+// verify, even while the payment is pending.
 export const meltNote = async (
   callback: string,
   k1: string,
   pr: string
 ): Promise<MeltResult> => {
-  const body = await callbackRequest(callback, [
-    ['k1', k1],
-    ['pr', pr.trim()]
-  ])
+  const body = await callbackRequest(
+    callback,
+    [
+      ['k1', k1],
+      ['pr', pr.trim()]
+    ],
+    'GET'
+  )
   return {
-    verify: body.verify,
+    verify:
+      typeof body.verify === 'string' && isAllowedServiceUrl(body.verify)
+        ? body.verify
+        : undefined,
     pr: typeof body.pr === 'string' ? body.pr : undefined
   }
 }
 
+// Where a melt stands, read off the LUD-21 verify its OK carried:
+// 'inFlight' (the note is pending; poll again), 'settled' (the note is
+// burned; the preimage, when given, is the receipt), or 'failed' (the
+// payment failed and the note is outstanding again, worth what it was:
+// LUD-21's "Not found", which a melt's verify answers once the note is
+// restored).
+export type MeltState =
+  | {state: 'inFlight'}
+  | {state: 'settled'; preimage: string | null}
+  | {state: 'failed'}
+
+// Reads a melt's verify answer, a parsed body or a ServiceError.
+export const parseMeltVerify = (body: any): MeltState => {
+  if (body?.status === 'ERROR') {
+    const reason = typeof body.reason === 'string' ? body.reason : ''
+    if (/^not found\.?$/i.test(reason.trim())) return {state: 'failed'}
+    throw new ServiceError(reason)
+  }
+  if (typeof body?.settled !== 'boolean') {
+    throw new Error('Service returned an unexpected verify response.')
+  }
+  if (!body.settled) return {state: 'inFlight'}
+  return {
+    state: 'settled',
+    preimage:
+      typeof body.preimage === 'string' && /^[0-9a-f]{64}$/i.test(body.preimage)
+        ? body.preimage.toLowerCase()
+        : null
+  }
+}
+
+// Follows a melt's verify once, without putting the spend on the wire
+// again. When `pr` is given, a settled answer's preimage must hash to its
+// payment hash, so a SERVICE cannot report somebody else's payment as this
+// one's receipt.
+export const fetchMeltState = async (
+  verifyUrl: string,
+  pr?: string
+): Promise<MeltState> => {
+  let body: any
+  try {
+    body = await lnurlFetch(verifyUrl)
+  } catch (err) {
+    if (err instanceof ServiceError) {
+      return parseMeltVerify({status: 'ERROR', reason: err.reason})
+    }
+    throw err
+  }
+  const state = parseMeltVerify(body)
+  if (state.state === 'settled' && state.preimage !== null && pr) {
+    if (
+      decodeBolt11PaymentHash(pr) !== null &&
+      !verifyMeltPreimage(pr, state.preimage)
+    ) {
+      throw new Error(
+        "The melt's verify reported a preimage for a different payment."
+      )
+    }
+  }
+  return state
+}
+
 // ---- hash-parameterized primitives ----
 //
-// The actual mint call behind rotate/split/merge, taking a hash the caller
-// already has instead of generating one itself. This is what a device/
+// The actual swap behind rotate/split/merge, taking the outputs the caller
+// already has instead of generating them itself. This is what a device/
 // hardware-vault integration would drive directly - its own new_secret/
 // new_secret_pair produces `h`/`h2` there, not this module's own
 // generateSecret(). rotateNote/splitNote/mergeNotes below are just the
@@ -449,19 +573,61 @@ export type HashedMutationResult = {signature?: string}
 
 // Key-path outputs must be certified. A plain hash output is
 // deliberately unsigned: there is no public note identifier to certify
-// without disclosing its bearer secret. If an older SERVICE still supplies a
-// well-formed optional signature for a hash, preserve it; otherwise absence or
-// malformed optional proof does not make the landed note unusable.
+// without disclosing its bearer secret. If SERVICE supplies a well-formed
+// certificate for a hash, preserve it; otherwise absence or a malformed
+// optional proof does not make the landed note unusable.
 const mutationSignature = (
   body: any,
-  field: 'c' | 'c2',
+  index: number,
   output: string
 ): string | undefined => {
-  if (isPubkeyCommitment(output)) return requireMutationSignature(body, field)
+  if (isPubkeyCommitment(output)) return requireMutationSignature(body, index)
   try {
-    return requireMutationSignature(body, field)
+    return requireMutationSignature(body, index)
   } catch {
     return undefined
+  }
+}
+
+export type SwapResult = {
+  // one per output, in order: its cs1, or undefined for a hash output
+  // SERVICE sent none for
+  signatures: (string | undefined)[]
+}
+
+// A swap (luds 67fbf61): burns every note in k1s and mints a note at every
+// output - each but the last worth its `amountsMsat` entry, in order, the
+// last the rest. As many outputs as k1s is a rotate, fewer a merge, more a
+// split. Free: the outputs hold exactly the burned value. Amounts are
+// positive whole msat, one fewer than outputs, refused locally before any
+// spend goes on the wire. `short` sends a bearer output's h as its 64-hex
+// short form instead of its cp1.
+export const swapNotesWithHash = async (
+  callback: string,
+  k1s: string[],
+  outputs: string[],
+  amountsMsat: number[] = [],
+  short = false
+): Promise<SwapResult> => {
+  if (outputs.length === 0) {
+    throw new Error('A swap needs at least one resulting note.')
+  }
+  if (amountsMsat.length !== outputs.length - 1) {
+    throw new Error('A swap carries exactly one fewer amount than outputs.')
+  }
+  if (amountsMsat.some(a => !Number.isSafeInteger(a) || a <= 0)) {
+    throw new Error('A swap amount must be a positive whole number of msat.')
+  }
+  const params: [string, string][] = [
+    ...k1s.map((k1): [string, string] => ['k1', k1])
+  ]
+  outputs.forEach((output, i) => {
+    params.push(['p', refOf(output, short)])
+    if (i < amountsMsat.length) params.push(['amount', String(amountsMsat[i])])
+  })
+  const body = await callbackRequest(callback, params, 'POST')
+  return {
+    signatures: outputs.map((output, i) => mutationSignature(body, i, output))
   }
 }
 
@@ -471,11 +637,8 @@ export const rotateNoteWithHash = async (
   h: string,
   short = false
 ): Promise<HashedMutationResult> => {
-  const body = await callbackRequest(callback, [
-    ['k1', k1],
-    ['p1', refOf(h, short)]
-  ])
-  const signature = mutationSignature(body, 'c', h)
+  const [signature] = (await swapNotesWithHash(callback, [k1], [h], [], short))
+    .signatures
   return signature === undefined ? {} : {signature}
 }
 
@@ -484,6 +647,8 @@ export type HashedSplitResult = {
   changeSignature?: string
 }
 
+// A two-way split: `h` worth amountMsat, the change `h2` the rest. The
+// change is the last `p`, so a seed-derived one comes off the change chain.
 export const splitNoteWithHash = async (
   callback: string,
   k1s: string[],
@@ -492,14 +657,9 @@ export const splitNoteWithHash = async (
   h2: string,
   short = false
 ): Promise<HashedSplitResult> => {
-  const body = await callbackRequest(callback, [
-    ...k1s.map((k1): [string, string] => ['k1', k1]),
-    ['amount', String(amountMsat)],
-    ['p1', refOf(h, short)],
-    ['p2', refOf(h2, short)]
-  ])
-  const signature = mutationSignature(body, 'c', h)
-  const changeSignature = mutationSignature(body, 'c2', h2)
+  const [signature, changeSignature] = (
+    await swapNotesWithHash(callback, k1s, [h, h2], [amountMsat], short)
+  ).signatures
   return {
     ...(signature === undefined ? {} : {signature}),
     ...(changeSignature === undefined ? {} : {changeSignature})
@@ -512,11 +672,8 @@ export const mergeNotesWithHash = async (
   h: string,
   short = false
 ): Promise<HashedMutationResult> => {
-  const body = await callbackRequest(callback, [
-    ...k1s.map((k1): [string, string] => ['k1', k1]),
-    ['p1', refOf(h, short)]
-  ])
-  const signature = mutationSignature(body, 'c', h)
+  const [signature] = (await swapNotesWithHash(callback, k1s, [h], [], short))
+    .signatures
   return signature === undefined ? {} : {signature}
 }
 
@@ -587,7 +744,7 @@ export const generateOutputSecret = (
 }
 
 // the value actually disclosed to SERVICE for a freshly generated output,
-// sent as p1/p2
+// sent as a swap's p
 export const disclosedValue = (secret: string): string => {
   if (isCk1(secret)) {
     const cp1 = cp1FromCk1(secret)
@@ -778,6 +935,7 @@ export const settleNote = async (
   const info = await fetchNoteInfo(
     withNewK1(baseUrl, k1, expectedAmountMsat, signature)
   )
+  if (isEmptyNote(info)) throw new NoteEmptyError()
   return {
     k1,
     amountMsat: info.maxWithdrawable,
