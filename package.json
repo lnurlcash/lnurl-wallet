@@ -23,7 +23,7 @@
     "@noble/hashes": "^2.4.0",
     "@scure/base": "^2.4.0",
     "@scure/bip32": "^2.4.0",
-    "@scure/bip39": "^2.4.0",
+    "@scure/bip39": "^2.5.0",
     "@scure/btc-signer": "^2.4.1",
     "@solidjs/router": "^2.0.1",
     "@solidjs/web": "^2.0.4",
