@@ -1,6 +1,6 @@
 import type {Component} from 'solid-js'
 import {Show, createSignal, onCleanup, onSettled} from 'solid-js'
-import jsQR from 'jsqr'
+import {start, type Camera} from '@forgesworn/qr/camera'
 
 export type ScannerProps = {
   // called once with the first QR payload that `accept` (if given) lets through
@@ -39,98 +39,43 @@ export const hasCameraDevice = async (): Promise<boolean> => {
   }
 }
 
-// Camera QR scanning: the native BarcodeDetector API when available (fast,
-// no extra decode work on the main thread), falling back to jsQR (~30kB)
-// decoding raw video frames via an off-screen canvas everywhere else -
-// notably Firefox, which still ships no BarcodeDetector on desktop or
-// mobile, and would otherwise be unable to scan at all.
+// The shared worker handles camera selection, backpressure and decoding.
 const Scanner: Component<ScannerProps> = props => {
   let videoRef: HTMLVideoElement | undefined
-  let stream: MediaStream | null = null
-  let timer: ReturnType<typeof setInterval> | null = null
+  let camera: Camera | undefined
   const [error, setError] = createSignal<string | null>(null)
-  const hasBarcodeDetector = 'BarcodeDetector' in window
-
   const stop = () => {
-    if (timer) clearInterval(timer)
-    timer = null
-    stream?.getTracks().forEach(track => track.stop())
-    stream = null
-  }
-
-  // shared by both detection paths - returns true once a value has been
-  // accepted and handed off, so the caller can stop its own scan loop
-  const handleValue = (value: string): boolean => {
-    if (!value) return false
-    if (props.accept && !props.accept(value)) return false
-    stop()
-    props.onScan(value)
-    return true
-  }
-
-  const scanWithBarcodeDetector = () => {
-    const detector = new (window as any).BarcodeDetector({
-      formats: ['qr_code']
-    })
-    timer = setInterval(async () => {
-      if (!videoRef || videoRef.readyState < 2) return
-      try {
-        const codes = await detector.detect(videoRef)
-        for (const code of codes) {
-          if (handleValue(String(code.rawValue || ''))) return
-        }
-      } catch {
-        // a single failed detection pass is not fatal - just try again
-      }
-    }, 250)
-  }
-
-  const scanWithJsQr = () => {
-    // an off-screen canvas, never attached to the DOM - only used to pull
-    // pixel data out of the video element for jsQR to decode
-    const canvas = document.createElement('canvas')
-    const ctx = canvas.getContext('2d', {willReadFrequently: true})
-    if (!ctx) return
-    timer = setInterval(() => {
-      if (!videoRef || videoRef.readyState < 2) return
-      canvas.width = videoRef.videoWidth
-      canvas.height = videoRef.videoHeight
-      ctx.drawImage(videoRef, 0, 0, canvas.width, canvas.height)
-      const frame = ctx.getImageData(0, 0, canvas.width, canvas.height)
-      const result = jsQR(frame.data, frame.width, frame.height)
-      if (result) handleValue(result.data)
-    }, 250)
+    camera?.stop()
+    camera = undefined
   }
 
   onSettled(() => {
-    void (async () => {
-      if (!navigator.mediaDevices?.getUserMedia) {
-        setError('Camera access is not available in this browser.')
-        return
+    if (!canScan() || !videoRef) {
+      setError('Camera access is not available in this browser.')
+      return
+    }
+    camera = start(
+      videoRef,
+      (_, frame) => {
+        for (const {text} of frame.hits) {
+          if (!text || (props.accept && !props.accept(text))) continue
+          stop()
+          props.onScan(text)
+          return
+        }
+      },
+      {
+        interval: 250,
+        maxCodes: 4,
+        onError(err) {
+          setError(
+            err instanceof DOMException && err.name === 'NotFoundError'
+              ? 'No camera was found.'
+              : 'Camera access was denied.'
+          )
+        }
       }
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: {facingMode: 'environment'}
-        })
-      } catch (err) {
-        // NotFoundError: hasCameraDevice's own probe (ScanToggle) missed a
-        // race - the camera was unplugged/reclaimed between probing and
-        // opening. Distinct message from an actual permission denial, which
-        // is the far more common real-world case.
-        setError(
-          err instanceof DOMException && err.name === 'NotFoundError'
-            ? 'No camera was found.'
-            : 'Camera access was denied.'
-        )
-        return
-      }
-      if (!videoRef) return
-      videoRef.srcObject = stream
-      await videoRef.play()
-
-      if (hasBarcodeDetector) scanWithBarcodeDetector()
-      else scanWithJsQr()
-    })()
+    )
   })
 
   onCleanup(stop)

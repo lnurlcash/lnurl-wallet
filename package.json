@@ -19,6 +19,7 @@
   },
   "dependencies": {
     "@fontsource/noto-sans": "^5.3.0",
+    "@forgesworn/qr": "0.3.20",
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0",
     "@scure/base": "^2.4.0",
@@ -27,15 +28,13 @@
     "@scure/btc-signer": "^2.4.1",
     "@solidjs/router": "^2.0.1",
     "@solidjs/web": "^2.0.4",
-    "jsqr": "^1.4.0",
     "pdf-lib": "^1.17.1",
-    "qrcode": "^1.5.4",
     "solid-js": "^2.0.4"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.2",
     "@solidjs/vite-plugin": "^3.0.1",
-    "@types/qrcode": "^1.5.6",
+    "@types/node": "22.20.2",
     "prettier": "^3.10.2",
     "sass": "^1.108.2",
     "solid-icons": "^2.0.0",

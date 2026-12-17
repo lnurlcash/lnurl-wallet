@@ -1,12 +1,6 @@
-import {create} from 'qrcode'
+import {encode} from '@forgesworn/qr'
 
-// QR code -> SVG, built on the `qrcode` package's own encoder (create()
-// only computes the module matrix - no canvas, no DOM). Replaces
-// solid-qr-code, which never moved past Solid 1.x. Error correction stays
-// at LOW, same as before: these codes are shown on a screen or saved as a
-// vector, never printed small and scuffed, and LOW keeps a long bolt11
-// invoice at the lowest version (= biggest modules) it can be.
-//
+// Use low error correction for compact on-screen invoices.
 // No quiet zone is drawn into the image itself - .qrcode's white border in
 // style.scss provides it on screen, same as it did for solid-qr-code.
 
@@ -19,8 +13,7 @@ export interface QrMatrix {
 }
 
 export const qrMatrix = (value: string): QrMatrix => {
-  const {modules} = create(value, {errorCorrectionLevel: 'L'})
-  const {size, data} = modules
+  const {size, modules: data} = encode(value, {ecc: 'L'})
   // one horizontal run per stretch of adjacent dark modules in a row,
   // instead of one square per module - several times shorter for a dense
   // code, and no hairline seams between neighbors when rasterized

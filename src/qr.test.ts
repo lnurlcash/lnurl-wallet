@@ -1,5 +1,5 @@
 import {describe, expect, it} from 'vitest'
-import {create} from 'qrcode'
+import {decodeModules} from '@forgesworn/qr'
 import {qrMatrix, qrSvg} from './qr'
 
 // decodes qrMatrix's run-length path back into a module grid
@@ -17,11 +17,9 @@ describe('qrMatrix', () => {
     // long enough to need a multi-block, higher-version code
     const value = `https://mint.test/withdraw?k1=${'ab12'.repeat(40)}`
     const {size, path} = qrMatrix(value)
-    const expected = create(value, {errorCorrectionLevel: 'L'}).modules
-    expect(size).toBe(expected.size)
-    expect(Array.from(rasterize(size, path))).toEqual(
-      Array.from(expected.data, b => (b ? 1 : 0))
-    )
+    const result = decodeModules(rasterize(size, path), size)
+    expect(result?.text).toBe(value)
+    expect(result?.ecc).toBe('L')
   })
 
   it('produces a standalone, scalable svg document', () => {
