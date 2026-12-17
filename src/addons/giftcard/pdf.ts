@@ -4,7 +4,7 @@
 // multi-ticket sheet. Same QR-as-filled-rectangles approach as raffle
 // (see pdfKit.ts's drawQr) so it stays crisp at any print size/DPI.
 //
-// pdf-lib/qrcode are dynamically imported inside buildGiftCardPdf, not
+// pdf-lib/@forgesworn/qr are dynamically imported inside buildGiftCardPdf, not
 // statically at the top of this file - see raffle/pdf.ts's own top
 // comment for why (bundle size for every holder who never opens this
 // addon). Only type-only imports stay static (erased at compile time).
@@ -76,7 +76,7 @@ export const buildGiftCardPdf = async (
 ): Promise<Uint8Array> => {
   const [{PDFDocument, StandardFonts, rgb}, QRCode] = await Promise.all([
     import('pdf-lib'),
-    import('qrcode')
+    import('@forgesworn/qr')
   ])
 
   const colors = GIFT_CARD_TEMPLATES[template] ?? GIFT_CARD_TEMPLATES.classic

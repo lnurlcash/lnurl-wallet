@@ -18,7 +18,7 @@ const pkg = JSON.parse(
 // policy can live - defense in depth: the app ships no inline scripts, no
 // third-party scripts and no DOM sinks, and this keeps it that way. Notes on
 // the shape:
-// - script-src 'self' works because the PWA registers from inside the
+// - script-src 'self' 'wasm-unsafe-eval' works because the PWA registers from inside the
 //   bundled JS (virtual:pwa-register), never an inline <script>
 // - style-src keeps 'unsafe-inline' for SolidJS style={{}} attributes
 // - connect-src must stay open to arbitrary https origins - LNURL calls go
@@ -32,7 +32,7 @@ const pkg = JSON.parse(
 // Dev is excluded entirely: the HMR websocket (ws://) and vite's dev client
 // would need exceptions that don't belong in the shipped policy.
 const CSP_CONTENT =
-  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src https: wss: http://localhost:* http://127.0.0.1:* http://0.0.0.0:* http://*.onion http://*.onion:*; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src https: wss: http://localhost:* http://127.0.0.1:* http://0.0.0.0:* http://*.onion http://*.onion:*; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
 
 const cspMetaPlugin = (): Plugin => ({
   name: 'csp-meta',
@@ -63,7 +63,7 @@ export default defineConfig({
       // app makes is a live LNURL/mint protocol call, and those must always
       // hit the network, never be served from a cache as if still current
       workbox: {
-        globPatterns: ['**/*.{js,css,html,woff,woff2,svg,png}'],
+        globPatterns: ['**/*.{js,css,html,woff,woff2,svg,png,wasm}'],
         // cleanupOutdatedCaches (on by default) drops the old precache
         // entries - old bundle files - once a new SW activates. clientsClaim
         // is what makes that activation actually reach an already-open tab:

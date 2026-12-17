@@ -9,7 +9,7 @@
 // project's preview mode and ticket-pricing cover-page section, neither of
 // which this addon's manifest uses.
 //
-// pdf-lib/qrcode are dynamically imported inside buildTicketPdf rather than
+// pdf-lib/@forgesworn/qr are dynamically imported inside buildTicketPdf rather than
 // statically at the top of this file - both are sizeable (pdf-lib alone
 // roughly doubled the app's main bundle when imported statically), and
 // every other holder who never opens an addon shouldn't pay for them. Only
@@ -129,7 +129,7 @@ export const buildTicketPdf = async (
 ): Promise<Uint8Array> => {
   const [{PDFDocument, StandardFonts, rgb}, QRCode] = await Promise.all([
     import('pdf-lib'),
-    import('qrcode')
+    import('@forgesworn/qr')
   ])
 
   const config: PdfConfig = {title, paper, showAmount}

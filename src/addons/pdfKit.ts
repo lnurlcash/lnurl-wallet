@@ -1,15 +1,15 @@
-// Small pdf-lib/qrcode drawing helpers shared by every addon that renders
+// Small pdf-lib/@forgesworn/qr drawing helpers shared by every addon that renders
 // a printable PDF (raffle/pdf.ts, giftcard/pdf.ts) - factored out once a
 // second real consumer needed the exact same "draw a QR matrix as filled
 // rectangles" and "wrap prose to a max width" logic, rather than each
-// addon keeping its own copy. Both pdf-lib and qrcode stay type-only
+// addon keeping its own copy. Both pdf-lib and @forgesworn/qr stay type-only
 // imports here (erased at compile time) - the actual modules are always
 // dynamically imported by the caller (see either pdf.ts's own top
 // comment on why), never pulled into the main bundle by this file.
 import type {PDFFont, PDFPage} from 'pdf-lib'
 
 export type Rgb = (typeof import('pdf-lib'))['rgb']
-export type QrModule = typeof import('qrcode')
+export type QrModule = typeof import('@forgesworn/qr')
 
 export const drawQr = (
   QRCode: QrModule,
@@ -20,12 +20,12 @@ export const drawQr = (
   y: number,
   size: number
 ): void => {
-  const qr = QRCode.create(text, {errorCorrectionLevel: 'M'})
-  const n = qr.modules.size
+  const qr = QRCode.encode(text, {ecc: 'M'})
+  const n = qr.size
   const cell = size / n
   for (let row = 0; row < n; row++) {
     for (let col = 0; col < n; col++) {
-      if (!qr.modules.get(row, col)) continue
+      if (!qr.modules[row * n + col]) continue
       page.drawRectangle({
         x: x + col * cell,
         // PDF y grows upward; row 0 of the matrix is the top of the code
