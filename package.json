@@ -34,7 +34,7 @@
   "devDependencies": {
     "@playwright/test": "^1.65.2",
     "@solidjs/vite-plugin": "^3.0.1",
-    "@types/node": "22.20.2",
+    "@types/node": "26.6.12",
     "prettier": "^3.10.2",
     "sass": "^1.109.0",
     "solid-icons": "^2.0.0",
