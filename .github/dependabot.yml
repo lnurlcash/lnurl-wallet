@@ -1,17 +1,34 @@
 # Keep the SHA-pinned actions in .github/workflows/ and the npm
 # dependencies current - Dependabot PRs update the pin and its `# vX`
-# comment together
+# comment together. Minor and patch bumps come as one PR per directory
+# (ten single PRs conflicted in the lockfile once merged one by one).
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
   - package-ecosystem: npm
     directory: /
     schedule:
       interval: weekly
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
+    ignore:
+      # sass 2 is outside vite's peer range (npm ERESOLVE, 2026-12)
+      - dependency-name: sass
+        update-types: [version-update:semver-major]
+      # follows the Node version the build targets, not the latest
+      - dependency-name: "@types/node"
+        update-types: [version-update:semver-major]
   - package-ecosystem: npm
     directory: /src/lib
     schedule:
       interval: weekly
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
