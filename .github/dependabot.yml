@@ -10,7 +10,7 @@ updates:
       interval: weekly
     groups:
       actions:
-        patterns: ["*"]
+        patterns: ['*']
   - package-ecosystem: npm
     directory: /
     schedule:
@@ -23,7 +23,7 @@ updates:
       - dependency-name: sass
         update-types: [version-update:semver-major]
       # follows the Node version the build targets, not the latest
-      - dependency-name: "@types/node"
+      - dependency-name: '@types/node'
         update-types: [version-update:semver-major]
   - package-ecosystem: npm
     directory: /src/lib
